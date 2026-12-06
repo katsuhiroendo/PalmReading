@@ -1,153 +1,190 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="ja">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#fff7f4">
-  <title>Palm reading</title>
-  <link rel="stylesheet" href="./style.css">
-  <script type="module" src="./app.mjs"></script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>てのひら日和 ― 手のひらで心をひらく手相鑑定</title>
+  <meta name="description" content="両手の手のひらを撮るだけ。6本の線を読みとって、生まれ持った本質・これからの流れ・恋のかたち・テーマ別の運勢を鑑定します。">
+  <meta name="theme-color" content="#FBF7F2">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho:wght@400;500;600;700&family=Zen+Kaku+Gothic+New:wght@400;500;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css?v=20261206a">
+  <script type="module" src="app.mjs?v=20261206a"></script>
 </head>
 <body>
-  <header class="masthead">
-    <a class="brand" href="./" aria-label="Palm reading ホーム"><span aria-hidden="true">🍀</span></a>
-    <button id="references" class="text-button">参考文献</button>
+  <canvas id="ambient" aria-hidden="true"></canvas>
+
+  <header class="topbar">
+    <button class="logo" id="logoBtn" aria-label="はじめに戻る">てのひら日和</button>
+    <div class="progress" id="progress" aria-hidden="true"></div>
+    <div class="top-tools">
+      <button class="sound-toggle" id="soundBtn" aria-pressed="true" aria-label="BGMと効果音を切り替え">
+        <span class="sound-on">♪ 音あり</span><span class="sound-off">音なし</span>
+      </button>
+    </div>
   </header>
-  <main>
-    <section class="studio" aria-labelledby="page-title">
+
+  <main id="app">
+    <!-- オープニング -->
+    <section class="screen" id="screen-intro" data-active>
       <div class="intro">
-        <h1 id="page-title">Palm reading</h1>
-        <div class="wizard" aria-label="鑑定の準備">
-          <p id="step-progress" class="step-progress" aria-live="polite">質問 1 / 5</p>
-          <div class="question-step" data-question data-choices="hand">
-            <h2 class="question-label" id="hand-question" tabindex="-1">どちらの手から撮る？</h2>
-            <input id="hand" type="hidden" value="RIGHT">
-            <div class="choice-grid two" role="group" aria-labelledby="hand-question">
-              <button class="choice mint" data-choice="RIGHT"><span class="choice-art" aria-hidden="true">✋</span>右手</button>
-              <button class="choice pink" data-choice="LEFT"><span class="choice-art mirror" aria-hidden="true">✋</span>左手</button>
-            </div>
-          </div>
-          <div class="question-step" data-question data-choices="dominant" hidden>
-            <h2 class="question-label" id="dominant-question" tabindex="-1">利き手はどちら？</h2>
-            <input id="dominant" type="hidden" value="">
-            <div class="choice-grid" role="group" aria-labelledby="dominant-question">
-              <button class="choice mint" data-choice="RIGHT"><span class="choice-art" aria-hidden="true">✋</span>右手</button>
-              <button class="choice pink" data-choice="LEFT"><span class="choice-art mirror" aria-hidden="true">✋</span>左手</button>
-              <button class="choice peach" data-choice="BOTH"><span class="choice-art" aria-hidden="true">👐</span>両手</button>
-              <button class="choice lilac" data-choice=""><span class="choice-art" aria-hidden="true">🫧</span>回答しない</button>
-            </div>
-          </div>
-          <div class="question-step" data-question data-choices="theme" hidden>
-            <h2 class="question-label" id="theme-question" tabindex="-1">気になるテーマは？</h2>
-            <input id="theme" type="hidden" value="any">
-            <div class="choice-grid" role="group" aria-labelledby="theme-question">
-              <button class="choice mint" data-choice="work"><span class="choice-art" aria-hidden="true">💼</span>仕事</button>
-              <button class="choice pink" data-choice="people"><span class="choice-art" aria-hidden="true">💐</span>人間関係</button>
-              <button class="choice peach" data-choice="daily"><span class="choice-art" aria-hidden="true">🏡</span>暮らし</button>
-              <button class="choice lilac" data-choice="any"><span class="choice-art" aria-hidden="true">🍀</span>おまかせ</button>
-            </div>
-          </div>
-          <div class="question-step date-step" data-question hidden>
-            <label class="question-label" for="birthdate"><span aria-hidden="true">🗓️</span> 生年月日 <small>任意</small></label>
-            <input id="birthdate" type="date" min="1900-01-01" max="2100-12-31" aria-describedby="birth-date-note">
-            <p id="birth-date-note" class="metric">四柱推命・星占いに使います。</p>
-          </div>
-          <div class="question-step date-step" data-question hidden>
-            <label class="question-label" for="birthtime"><span aria-hidden="true">🕰️</span> 出生時刻 <small>任意</small></label>
-            <input id="birthtime" type="time" aria-describedby="birth-time-note">
-            <p id="birth-time-note" class="metric">日本標準時</p>
-          </div>
-          <div class="question-step capture-step" id="capture-step" data-question hidden>
-            <h2 id="capture-title" tabindex="-1">右手を撮影</h2>
-            <div class="capture-progress" role="status" aria-label="左右の撮影状況">
-              <span id="right-progress">右手・未撮影</span><span id="left-progress">左手・未撮影</span>
-            </div>
-            <label class="auto-option"><input id="auto" type="checkbox" checked> 手をかざして自動撮影</label>
-            <label class="auto-option"><input id="monochrome" type="checkbox" checked> モノクロで表示</label>
-            <div class="actions capture-actions">
-              <button id="camera" class="primary"><span aria-hidden="true">📷</span> カメラを開く</button>
-              <button id="take" class="primary" hidden>撮影して鑑定</button>
-              <button id="stop" class="text-button" hidden>カメラを閉じる</button>
-              <button id="pick" class="text-button"><span aria-hidden="true">🖼️</span> 画像を選ぶ</button>
-              <input id="file" type="file" accept="image/*" hidden>
-            </div>
-            <p id="status" role="status" aria-live="polite"></p>
-            <p id="capture-guidance" class="metric" role="status" hidden></p>
-          </div>
-          <div class="actions wizard-navigation">
-            <button id="previous-question" class="text-button" hidden>戻る</button>
-            <button id="choose-hand" class="text-button" hidden>撮る手を変更</button>
-            <button id="next-question" class="primary" hidden>次へ</button>
-          </div>
+        <p class="intro-eyebrow">Palm Reading Atelier</p>
+        <h1 class="intro-title"><span>てのひら</span><span>日和</span></h1>
+        <p class="intro-sub">手のひらで心をひらく、手相鑑定</p>
+        <div class="intro-art" aria-hidden="true">
+          <span style="--c:#F3C9CF;--d:0s"></span><span style="--c:#CFE0D3;--d:.6s"></span><span style="--c:#D9D0EA;--d:1.2s"></span><span style="--c:#F6E2C0;--d:1.8s"></span>
         </div>
+        <p class="intro-lead">
+          両手の手のひらを、やさしい光の中で撮ってください。<br>
+          6本の線の<em>長さ・向き・深さ</em>を読みとり、<br class="pc">ふたつの手のちがいから、<br>
+          生まれ持った本質・これからの流れ・恋のかたちをお届けします。
+        </p>
+        <button class="btn btn-primary" id="startBtn">鑑定をはじめる</button>
+        <p class="intro-note">所要時間 約3分 ／ 写真は端末の中だけで解析し、保存しません</p>
+        <a class="intro-last" id="recordsLink" href="#" hidden>鑑定の記録</a>
       </div>
-      <figure class="studio-figure">
-        <div class="stage">
-          <img id="illustration" src="./assets/spring-garden.webp" alt="四つ葉のクローバー、淡い花束、2匹の蝶の水彩イラスト">
-          <video id="preview" autoplay muted playsinline hidden aria-label="カメラのプレビュー"></video>
-          <div id="framing" class="framing" hidden aria-hidden="true"></div>
-          <canvas id="review" hidden role="img" aria-label="検出した掌線を色分けして描いた手のひらの模式図"></canvas>
-        </div>
-        <figcaption id="caption"></figcaption>
-        <div class="review-options" id="review-options" role="group" aria-label="線を重ねる画像" hidden>
-          <button id="view-diagram" aria-pressed="true">手のひらの図</button>
-          <button id="view-photo" aria-pressed="false">全体写真</button>
-          <button id="view-detail" aria-pressed="false" hidden>アップ写真</button>
-        </div>
-        <ul id="line-legend" class="line-legend" aria-label="検出した線の色" hidden></ul>
-      </figure>
     </section>
-    <section id="results" class="results" aria-labelledby="result-title" hidden>
-      <div class="result-heading">
-        <div><h2 id="result-title" tabindex="-1">手のひらの読みとき</h2><p id="result-context"></p></div>
-        <div class="actions"><button id="add-photo" class="primary">全体写真を追加</button><button id="close-up" class="text-button">アップ撮影へ</button><button id="next-hand" class="text-button" hidden>もう片方を撮影</button><button id="download" class="text-button">測定結果を保存</button><button id="reset" class="text-button">新しい鑑定</button></div>
+
+    <!-- 鑑定の記録 -->
+    <section class="screen" id="screen-records">
+      <div class="question history">
+        <p class="scene-layer">この端末に保存された鑑定</p>
+        <h2 class="scene-title">鑑定の記録</h2>
+        <p class="story" id="recordsLead">ひらきたい鑑定を選んでください。<br>記録はこの端末の中だけに、最大20人まで保存されます。</p>
+        <ul class="h-list" id="recordsList"></ul>
+        <div class="r-actions">
+          <button class="btn btn-ghost btn-sm" id="exportBtn" type="button">記録を書き出す</button>
+          <label class="btn btn-ghost btn-sm">記録を読みこむ<input type="file" id="importFile" accept="application/json,.json" hidden></label>
+        </div>
+        <button class="btn btn-ghost" id="recordsBack" type="button">トップへもどる</button>
       </div>
-      <p id="capture-evidence" class="metric"></p>
-      <p id="six-line-summary" class="metric" role="status"></p>
-      <section class="overall-reading" aria-labelledby="overall-title">
-        <h3 id="overall-title">全体運</h3>
-        <p id="overall-evidence" class="metric" hidden></p>
-        <div id="overall-summary"></div>
-      </section>
-      <p id="next-capture-guide" class="metric" hidden></p>
-      <button id="guided-next" class="text-button" hidden>案内に沿って次を撮影</button>
-      <div class="hand-picker" id="hand-picker" role="group" aria-label="鑑定を表示する手" hidden>
-        <button id="show-right" aria-pressed="false">右手の鑑定</button>
-        <button id="show-left" aria-pressed="false">左手の鑑定</button>
+    </section>
+
+    <!-- はじめの質問 -->
+    <section class="screen" id="screen-profile">
+      <div class="question profile-q">
+        <p class="scene-layer" id="pStep"></p>
+        <div class="p-dots" id="pDots" aria-hidden="true"></div>
+        <h2 class="scene-title" id="pTitle"></h2>
+        <p class="story" id="pLead"></p>
+        <div id="pBody"></div>
+        <button class="btn btn-ghost p-back" id="pBack" type="button">もどる</button>
       </div>
-      <p id="special" hidden></p>
-      <div id="lines"></div>
-      <section class="supplementary" aria-labelledby="secondary-title">
-        <h3 id="secondary-title">補助線の鑑定</h3>
-        <div id="secondary-lines"></div>
-      </section>
-      <section id="comparison" class="supplementary" aria-labelledby="comparison-title" hidden>
-        <h3 id="comparison-title">左右の比較</h3>
-        <p>左右それぞれの掌の大きさで正規化した線の長さです。検出できた線同士を比較できます。</p>
-        <table><thead><tr><th scope="col">掌線</th><th scope="col">右手</th><th scope="col">左手</th><th scope="col">差の大きさ</th></tr></thead><tbody id="comparison-rows"></tbody></table>
-      </section>
-      <section class="topics" aria-labelledby="topic-title">
-        <h3 id="topic-title">テーマ別の鑑定</h3>
-        <p>写真で確認できた線をもとにした、伝統的な手相の読み方です。</p>
-        <div id="topics"></div>
-      </section>
-      <section id="calendar-result" class="supplementary" aria-labelledby="calendar-title" hidden>
-        <h3 id="calendar-title">四柱推命と星占い</h3>
-        <dl id="calendar-values"></dl>
-        <p id="calendar-summary"></p>
-        <p id="calendar-note" class="metric"></p>
-      </section>
+    </section>
+
+    <!-- 呼吸 -->
+    <section class="screen" id="screen-breath">
+      <div class="breath">
+        <div class="breath-circle"><span id="breathText">吸って…</span></div>
+        <p class="breath-lead">両手をこすり合わせて温め、ひとつ深呼吸を。</p>
+        <button class="btn btn-ghost" id="skipBreath">はじめる</button>
+      </div>
+    </section>
+
+    <!-- 撮影 -->
+    <section class="screen" id="screen-capture">
+      <div class="paint">
+        <div class="paint-stage">
+          <div class="scene-head">
+            <p class="scene-layer" id="capLayer"></p>
+            <h2 class="scene-title" id="capTitle"></h2>
+          </div>
+          <div class="canvas-frame viewfinder" id="viewfinder">
+            <video id="video" playsinline muted></video>
+            <canvas id="overlay"></canvas>
+            <div class="vf-idle" id="vfIdle">
+              <div class="vf-hand" id="vfHand" aria-hidden="true"></div>
+              <p>カメラをひらくと、ここに映像が出ます</p>
+            </div>
+            <div class="vf-msg" id="vfMsg" hidden></div>
+            <svg class="hold-ring" id="holdRing" viewBox="0 0 44 44" aria-hidden="true"><circle cx="22" cy="22" r="19"/><circle class="arc" cx="22" cy="22" r="19"/></svg>
+            <div class="flash" id="flash"></div>
+          </div>
+          <ul class="checks" id="checks" aria-live="polite">
+            <li data-k="hand">手の向き</li><li data-k="size">大きさ</li><li data-k="angle">角度</li><li data-k="light">明るさ</li><li data-k="focus">ピント</li>
+          </ul>
+        </div>
+        <div class="paint-panel">
+          <p class="story" id="capStory"></p>
+          <ol class="tips">
+            <li><b>光</b>窓辺などのやわらかな明るさで。強い光が片側から当たると、影が線を隠します。</li>
+            <li><b>形</b>指を軽く開き、手のひらをまっすぐカメラへ。線が薄い人は、ほんの少しだけ手をすぼめて。</li>
+            <li><b>範囲</b>指の付け根から手首までが画面に入る距離で。背景は無地がおすすめです。</li>
+          </ol>
+          <p class="status" id="capStatus" role="status"></p>
+          <div class="panel-foot cap-actions">
+            <button class="btn btn-primary" id="camBtn">カメラをひらく</button>
+            <button class="btn btn-ghost btn-sm" id="shutterBtn" hidden>手動で撮影</button>
+            <button class="btn btn-ghost btn-sm" id="flipBtn" hidden>カメラを切り替え</button>
+            <label class="btn btn-ghost btn-sm" id="nativeCamBtn" hidden>スマホのカメラで撮る<input type="file" id="nativeCam" accept="image/*" capture="environment" hidden></label>
+            <label class="btn btn-ghost btn-sm">画像から選ぶ<input type="file" id="pickFile" accept="image/*" hidden></label>
+          </div>
+          <button class="link-btn" id="skipHand" hidden>この手は撮らずに、片手で鑑定する</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 撮影の確認 -->
+    <section class="screen" id="screen-review">
+      <div class="paint">
+        <div class="paint-stage">
+          <div class="scene-head">
+            <p class="scene-layer" id="revLayer"></p>
+            <h2 class="scene-title">読みとれた線</h2>
+          </div>
+          <div class="canvas-frame"><canvas id="revCanvas" class="palm-canvas"></canvas></div>
+          <div class="seg-row view-toggle" id="revToggle">
+            <button aria-pressed="true" data-view="photo">写真に重ねる</button><button aria-pressed="false" data-view="diagram">図で見る</button>
+          </div>
+        </div>
+        <div class="paint-panel">
+          <p class="story" id="revStory"></p>
+          <ul class="line-chips" id="revLines"></ul>
+          <p class="meta" id="revMeta"></p>
+          <div class="panel-foot">
+            <button class="btn btn-ghost" id="retakeBtn">撮り直す</button>
+            <button class="btn btn-primary" id="acceptBtn">この手で進む</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 絵カード質問 -->
+    <section class="screen" id="screen-question">
+      <div class="question">
+        <p class="scene-layer">ひと休みの質問</p>
+        <h2 class="scene-title" id="qTitle"></h2>
+        <p class="story" id="qLead"></p>
+        <div class="cards" id="qCards"></div>
+      </div>
+    </section>
+
+    <!-- 鑑定中 -->
+    <section class="screen" id="screen-brew">
+      <div class="brew">
+        <div class="brew-orb" id="brewOrb"></div>
+        <p class="brew-title">あなたの手を読みといています</p>
+        <p class="brew-step" id="brewStep">線の長さと向きを測っています…</p>
+      </div>
+    </section>
+
+    <!-- 結果 -->
+    <section class="screen" id="screen-result">
+      <div class="result" id="result"></div>
     </section>
   </main>
-  <footer>
-    <span>画像はブラウザ内で処理します。</span>
-    <span>手相・占いを楽しむツールです。</span>
-  </footer>
-  <dialog id="library" aria-labelledby="library-title">
-    <form method="dialog"><button class="text-button">閉じる</button></form>
-    <h2 id="library-title">参考文献</h2>
-    <p>論文は掌線の形や画像処理の設計に参照しています。結果に示す手相の読み方は伝統的な解釈です。</p>
-    <ul id="sources"></ul>
-  </dialog>
+
+  <div class="modal" id="saveModal" hidden>
+    <div class="modal-body">
+      <p class="modal-title">手相カード</p>
+      <img id="saveImg" alt="鑑定結果カード">
+      <p class="modal-note">スマートフォンは画像を長押しで保存できます</p>
+      <div class="modal-actions">
+        <a class="btn btn-primary" id="saveLink" download="tenohira.png">画像をダウンロード</a>
+        <button class="btn btn-ghost" id="closeModal">閉じる</button>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

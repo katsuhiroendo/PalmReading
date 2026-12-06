@@ -1,769 +1,838 @@
-import { analyze, medianPlane } from "./trace.mjs";
-import { inspect, loadModel, snapshot } from "./vision.mjs";
-import { createHoldDetector, isOpenHand } from "./auto-capture.mjs";
-import { compareHands, handNames, lineNames, secondaryLineNames, lineReading, overallReading, topicReadings } from "./reading.mjs";
-import { calendarReading } from "./calendar-reading.mjs";
-import { drawDiagram, drawPhoto, lineColors as colors } from "./palm-drawing.mjs";
-import { matchesCaptureGuide, nextCapture } from "./capture-guidance.mjs";
+// てのひら日和 ― 画面の流れ（いろこころ と同じ進行）
+// はじめの質問 → 深呼吸 → 生まれ持った手を撮る → 確認 → 問い1 → 利き手を撮る → 確認 → 問い2 → 問い3 → 鑑定中 → 結果
+import { loadModel } from './vision.mjs';
+import { createCapture, analyzeImageFile } from './camera.mjs';
+import { encodeHand, decodeHand } from './palmcode.mjs';
+import { LINE_KEYS } from './palmlines.mjs';
+import { chooseQuestion, diagnose } from './engine.mjs';
+import { ADAPT_LEAD, THEMES, DOMINANT } from './data.mjs';
+import * as SH from './share.mjs';
+import * as QR from './qr.mjs';
+import { icon } from './icons.mjs';
+import { Ambient, Sound, Music, LINE_COLORS, LINE_LABELS, drawPalm, animatePalm, renderCard } from './art.mjs';
+import { calendarReading } from './calendar-reading.mjs';
 
-const ui = Object.fromEntries([...document.querySelectorAll("[id]")].map(element => [element.id, element]));
-const $ = id => ui[id];
-const controls = ["camera", "take", "stop", "pick", "hand", "dominant", "theme", "reset", "download", "auto", "next-hand", "show-right", "show-left", "birthdate", "birthtime", "previous-question", "next-question", "choose-hand", "add-photo", "close-up", "view-diagram", "view-photo", "view-detail", "guided-next"];
-const allLineNames = { ...lineNames, ...secondaryLineNames, transverse: "横断線" };
-const defaultCaption = $("caption").textContent;
-const cameraGuide = "手のひらを正面に向け、指を開いてください。";
-const holdGuide = "手を認識しました。そのまま静止してください。";
-let stream;
-let watcher;
-let report;
-const records = new Map();
-let displayedHand;
-let captureDetail = false;
-let guidance;
-let library;
-let busy = false;
-let generation = 0;
-const questionSteps = [...document.querySelectorAll("[data-question]")];
-const captureStep = questionSteps.length - 1;
-let question = 0;
-let changingHand = false;
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const HAND_JA = { LEFT: '左手', RIGHT: '右手' };
+const TINTS = ['#F3C9CF', '#F6E2C0', '#CFE0D3', '#D4E8F6', '#D9D0EA', '#F2D9C4'];
 
-function updateCaptureTitle() {
-  const hand = $("hand").value;
-  const previous = records.get(hand);
-  const count = (captureDetail ? previous?.closeTakes.length : previous?.wholeTakes.length) ?? 0;
-  $("capture-title").textContent = `${handNames[hand]}の${captureDetail ? "アップ" : "全体"}を撮影${count ? `（${count + 1}回目）` : ""}`;
-}
+const STEPS = [
+  { type: 'cap', which: 'innate' }, { type: 'q', q: 'q1' },
+  { type: 'cap', which: 'acquired' }, { type: 'q', q: 'q2' }, { type: 'q', q: 'q3' },
+];
 
-const selectedRecord = () => records.get($("hand").value);
-const detailBase = () => captureDetail ? selectedRecord() : undefined;
-const captureGuide = () => guidance?.instruction ?? (captureDetail ? "指の付け根から手首までを大きく写してください。" :
-  selectedRecord() ? "同じ手を開き直し、前の写真とは光の当たり方を少し変えて撮影してください。" : cameraGuide);
+const state = {
+  profile: { name: '', dominant: null, theme: null, birthday: '' }, pstep: 0,
+  step: -1, hands: { innate: null, acquired: null }, skipped: false, answers: {}, qviews: {},
+  pending: null, view: 'photo', result: null, hash: '', restored: false, own: false,
+  model: null, capture: null, stopHero: null, knowledge: null, resultHand: 'acquired',
+};
 
-function setGuidance(next) {
-  guidance = next;
-  const status = $("capture-guidance");
-  status.hidden = !next;
-  status.textContent = next ? `未確認 ${next.missing.join("、")}` : "";
-}
+const knowledgeReady = fetch('knowledge.json').then((r) => r.json()).then((k) => { state.knowledge = k; return k; });
 
-function showQuestion(index, focus = true) {
-  if (index !== captureStep && stream) {
-    closeCamera();
-    if (displayedHand) showReading(displayedHand);
-    else setStage("default");
-  }
-  question = index;
-  questionSteps.forEach((step, position) => { step.hidden = position !== index; });
-  const step = questionSteps[index];
-  const choices = step.dataset.choices;
-  if (choices) {
-    step.querySelectorAll("[data-choice]").forEach(button => {
-      button.setAttribute("aria-pressed", String(button.dataset.choice === $(choices).value));
-    });
-  }
-  $("step-progress").textContent = index === captureStep ? "撮影" : `質問 ${index + 1} / ${captureStep}`;
-  $("previous-question").hidden = index === 0;
-  $("choose-hand").hidden = index !== captureStep;
-  $("next-question").hidden = Boolean(choices) || index === captureStep;
-  updateDateAction();
-  updateCaptureTitle();
-  if (focus) step.querySelector("h2, input:not([type='hidden'])")?.focus();
-}
-
-function updateDateAction() {
-  if (question === 3) $("next-question").textContent = $("birthdate").value ? "次へ" : "スキップ";
-  if (question === 4) $("next-question").textContent = $("birthtime").value ? "撮影へ" : "時刻不明で進む";
-}
-
-for (const [index, step] of questionSteps.entries()) {
-  step.addEventListener("click", event => {
-    const button = event.target.closest("button[data-choice]");
-    if (!button || index !== question || busy) return;
-    $(step.dataset.choices).value = button.dataset.choice;
-    const next = changingHand ? captureStep : index + 1;
-    changingHand = false;
-    showQuestion(next);
-  });
-}
-$("birthdate").addEventListener("input", updateDateAction);
-$("birthtime").addEventListener("input", updateDateAction);
-
-$("next-question").addEventListener("click", () => {
-  const field = questionSteps[question].querySelector("input");
-  if (field && !field.reportValidity()) return;
-  const next = question === 3 && !$("birthdate").value ? captureStep : question + 1;
-  showQuestion(next);
-});
-$("previous-question").addEventListener("click", () => {
-  const previous = question === captureStep && !$("birthdate").value ? 3 : question - 1;
-  showQuestion(previous);
-});
-$("choose-hand").addEventListener("click", () => {
-  captureDetail = false;
-  setGuidance(null);
-  changingHand = true;
-  showQuestion(0);
-});
-
-function getLibrary() {
-  library ??= fetch("./knowledge.json").then(response => {
-    if (!response.ok) throw new Error("鑑定ルールを読み込めませんでした。");
-    return response.json();
-  }).catch(error => {
-    library = null;
-    throw error;
-  });
-  return library;
-}
-
-function setStage(stage) {
-  $("preview").hidden = stage !== "camera";
-  $("framing").hidden = stage !== "camera";
-  $("illustration").hidden = stage !== "default";
-  $("review").hidden = stage !== "result";
-  $("review-options").hidden = stage !== "result";
-  $("line-legend").hidden = stage !== "result" || !$("line-legend").children.length;
-  $("camera").hidden = stage === "camera";
-  $("stop").hidden = stage !== "camera";
-  $("take").hidden = stage !== "camera";
-  if (stage !== "result") $("caption").textContent = stage === "camera" ? captureGuide() : defaultCaption;
-}
-
-function closeCamera() {
-  stopAutoCapture();
-  stream?.getTracks().forEach(track => track.stop());
-  stream = null;
-  $("preview").srcObject = null;
-}
-
-function stopAutoCapture() {
-  clearTimeout(watcher?.timer);
-  watcher = null;
-  $("framing").removeAttribute("data-ready");
-}
-
-async function startAutoCapture() {
-  stopAutoCapture();
-  if (!$("auto").checked || !stream?.active) return;
-  const session = {};
-  watcher = session;
-  const video = $("preview");
-  const hold = createHoldDetector();
-  let lastVideoTime = -1;
-  const show = message => {
-    if ($("status").textContent !== message) $("status").textContent = message;
-  };
-  let model;
-  try {
-    model = await loadModel();
-  } catch (error) {
-    if (watcher === session && !busy) show(cameraError(error));
-    return;
-  }
-  function check() {
-    if (watcher !== session || !stream?.active) return;
-    session.timer = setTimeout(check, 240);
-    if (busy || document.hidden || $("library").open || video.readyState < 2) {
-      hold.reset();
-      $("framing").removeAttribute("data-ready");
-      return;
-    }
-    if (video.currentTime === lastVideoTime) return;
-    lastVideoTime = video.currentTime;
-    let frame;
-    try {
-      frame = inspect(snapshot(video, video.videoWidth, video.videoHeight), model, $("hand").value, detailBase()?.display);
-    } catch (error) {
-      hold.reset();
-      $("framing").removeAttribute("data-ready");
-      show(cameraError(error));
-      return;
-    }
-    if (!captureDetail && !isOpenHand(frame)) {
-      hold.reset();
-      $("framing").removeAttribute("data-ready");
-      show(cameraGuide);
-      return;
-    }
-    if (!matchesCaptureGuide(frame, guidance, selectedRecord()?.lastFrame)) {
-      hold.reset();
-      $("framing").removeAttribute("data-ready");
-      show(captureGuide());
-      return;
-    }
-    $("framing").setAttribute("data-ready", "");
-    show(holdGuide);
-    const ready = hold.add(frame, performance.now());
-    if (!ready) return;
-    stopAutoCapture();
-    void run("自動撮影しました。掌線を照合しています…", async isCurrent => {
-      const knowledge = await getLibrary();
-      if (isCurrent()) finishReading(ready, "camera", knowledge, "auto");
-    });
-  }
-  check();
-}
-function clearResult() {
-  report = null;
-  $("results").hidden = true;
-  $("review").width = 0;
-  $("review").height = 0;
-}
-function reset() {
-  closeCamera();
-  records.clear();
-  displayedHand = undefined;
-  captureDetail = false;
-  setGuidance(null);
-  clearResult();
-  $("hand").value = "RIGHT";
-  $("dominant").value = "";
-  $("theme").value = "any";
-  $("birthdate").value = "";
-  $("birthtime").value = "";
-  changingHand = false;
-  showQuestion(0, false);
-  renderProgress();
-  setStage("default");
-  $("status").textContent = "";
-}
-function cameraError(error) {
-  if (error.name === "NotAllowedError") return "ブラウザとPCの設定でカメラを許可してください。画像からも鑑定できます。";
-  if (error.name === "NotFoundError") return "カメラが見つかりません。接続を確認するか、画像を選んでください。";
-  if (error.name === "NotReadableError") return "カメラを使えませんでした。他のアプリで使用中か確認してください。";
-  return error.message || "処理に失敗しました。もう一度お試しください。";
-}
-
-async function run(message, action) {
-  if (busy) return;
-  const current = ++generation;
-  busy = true;
-  controls.forEach(id => { $(id).disabled = true; });
-  $("status").textContent = message;
-  try {
-    await action(() => current === generation);
-  } catch (error) {
-    if (current === generation) $("status").textContent = cameraError(error);
-  } finally {
-    busy = false;
-    controls.forEach(id => { $(id).disabled = false; });
-  }
-}
-
-async function openCamera() {
-  await run("カメラを開いています…", async isCurrent => {
-    if (!navigator.mediaDevices?.getUserMedia) throw new Error("カメラを使うには localhost または HTTPS で開いてください。");
-    const nextStream = await navigator.mediaDevices.getUserMedia({
-      audio: false, video: { width: { ideal: 1280 }, height: { ideal: 960 }, facingMode: "user" },
-    });
-    if (!isCurrent()) {
-      nextStream.getTracks().forEach(track => track.stop());
-      return;
-    }
-    closeCamera();
-    stream = nextStream;
-    try {
-      $("preview").srcObject = stream;
-      await $("preview").play();
-      if (!isCurrent()) return;
-    } catch (error) {
-      closeCamera();
-      throw error;
-    }
-    clearResult();
-    setStage("camera");
-    $("status").textContent = captureGuide();
-  });
-  if (!$("take").hidden) {
-    $("take").focus();
-    void startAutoCapture();
-  }
-}
-
-$("camera").addEventListener("click", openCamera);
-$("next-hand").addEventListener("click", () => {
-  captureDetail = false;
-  setGuidance(null);
-  $("hand").value = records.has("RIGHT") ? "LEFT" : "RIGHT";
-  showQuestion(captureStep, false);
-  $("status").textContent = `${handNames[$("hand").value]}を選びました。カメラか画像で撮影を続けてください。`;
-  $("camera").focus();
-});
-function addCapture(detail, guide = null) {
-  if (!displayedHand) return;
-  captureDetail = detail;
-  setGuidance(guide);
-  $("hand").value = displayedHand;
-  showQuestion(captureStep, false);
-  $("status").textContent = captureGuide();
-  $("camera").focus();
-}
-$("add-photo").addEventListener("click", () => addCapture(false));
-$("close-up").addEventListener("click", () => addCapture(true));
-$("guided-next").addEventListener("click", () => {
-  const record = records.get(displayedHand);
-  if (!record) return;
-  const guide = nextCapture(record.handReport.features, record.wholeTakes.length + record.closeTakes.length, record.lastWasDetail);
-  if (guide) addCapture(guide.detail, guide);
-});
-for (const [id, view] of [["view-diagram", "diagram"], ["view-photo", "photo"], ["view-detail", "detail"]]) {
-  $(id).addEventListener("click", () => showReview(view));
-}
-function syncMonochrome() {
-  $("preview").classList.toggle("monochrome", $("monochrome").checked);
-  if ($("review").hidden) return;
-  if ($("view-photo").getAttribute("aria-pressed") === "true") showReview("photo");
-  if ($("view-detail").getAttribute("aria-pressed") === "true") showReview("detail");
-}
-$("monochrome").addEventListener("change", syncMonochrome);
-syncMonochrome();
-$("birthdate").addEventListener("change", renderCalendar);
-$("birthtime").addEventListener("change", renderCalendar);
-$("show-right").addEventListener("click", () => showReading("RIGHT"));
-$("show-left").addEventListener("click", () => showReading("LEFT"));
-
-$("auto").addEventListener("change", () => {
-  if (!stream?.active) return;
-  $("status").textContent = $("auto").checked ? captureGuide() : "準備ができたら「撮影して鑑定」を押してください。";
-  void startAutoCapture();
-});
-$("preview").addEventListener("emptied", () => {
-  if (!stream?.active) stopAutoCapture();
-});
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) stopAutoCapture();
-  else if (stream?.active && !busy) void startAutoCapture();
-});
-
-$("stop").addEventListener("click", () => {
-  closeCamera();
-  setGuidance(null);
-  captureDetail = false;
-  updateCaptureTitle();
-  if (displayedHand) showReading(displayedHand);
-  else setStage("default");
-  $("status").textContent = "";
-  $("camera").focus();
-});
-$("reset").addEventListener("click", () => { reset(); $("hand-question").focus(); });
-$("pick").addEventListener("click", () => $("file").click());
-window.addEventListener("pagehide", () => { generation++; reset(); });
-
-$("take").addEventListener("click", () => run("手を動かさず、そのままお待ちください…", async isCurrent => {
-  const frames = [];
-  for (let i = 0; i < 3; i++) {
-    const video = $("preview");
-    if (!isCurrent()) return;
-    if (!video.videoWidth || !stream?.active) throw new Error("カメラの映像を取得できません。開き直してください。");
-    frames.push(snapshot(video, video.videoWidth, video.videoHeight));
-    if (i < 2) await new Promise(resolve => setTimeout(resolve, 190));
-  }
-  $("status").textContent = "3枚の画像から掌線を照合しています…";
-  await readFrames(frames, "camera", isCurrent);
-}));
-
-$("file").addEventListener("change", () => {
-  const file = $("file").files[0];
-  $("file").value = "";
-  if (!file) return;
-  void run("画像を解析しています…", async isCurrent => {
-    if (file.size > 24 * 1024 * 1024) throw new Error("24 MB 以下の画像を選んでください。");
-    const digest = crypto.subtle && await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
-    const fingerprint = digest && Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, "0")).join("");
-    if (fingerprint && [...records.values()].some(record =>
-      [...record.wholeTakes, ...record.closeTakes].some(take => take.fingerprint === fingerprint))) {
-      throw new Error("この写真は取り込み済みです。同じ手を別に撮影した写真を選んでください。");
-    }
-    const url = URL.createObjectURL(file);
-    try {
-      const image = new Image();
-      image.src = url;
-      try {
-        await image.decode();
-      } catch {
-        throw new Error("画像を開けませんでした。JPEG、PNG、WebP などの画像を選んでください。");
-      }
-      if (isCurrent()) await readFrames([snapshot(image, image.naturalWidth, image.naturalHeight)], "image", isCurrent, fingerprint);
-    } finally {
-      URL.revokeObjectURL(url);
-    }
-  });
-});
-
-async function readFrames(frames, input, isCurrent, fingerprint) {
-  const [knowledge, model] = await Promise.all([getLibrary(), loadModel()]);
-  if (!isCurrent()) return;
-  const valid = [];
-  let failure;
-  for (const frame of frames) {
-    try {
-      const base = detailBase();
-      const expected = input === "camera" ? $("hand").value : selectedRecord()?.display.geometry.facingHand;
-      const inspected = inspect(frame, model, expected, base?.display);
-      if (input === "camera" && !matchesCaptureGuide(inspected, guidance, selectedRecord()?.lastFrame)) {
-        throw new Error(captureGuide());
-      }
-      valid.push(inspected);
-    } catch (error) {
-      failure = error;
-    }
-  }
-  if (valid.length < Math.min(2, frames.length)) throw failure;
-  finishReading(valid, input, knowledge, input === "camera" ? "manual" : null, fingerprint);
-}
-
-function finishReading(valid, input, knowledge, captureMode, fingerprint) {
-  const previous = selectedRecord();
-  const detail = Boolean(detailBase());
-  const display = previous?.display ?? valid[0];
-  const take = {
-    plane: medianPlane(valid.map(frame => frame.gray)), input, frames_analyzed: valid.length,
-    ...(captureMode && { capture_mode: captureMode }), ...(fingerprint && { fingerprint }),
-  };
-  const wholeTakes = [...(previous?.wholeTakes ?? []), ...(detail ? [] : [take])];
-  const closeTakes = [...(previous?.closeTakes ?? []), ...(detail ? [take] : [])];
-  const { paths, branches, features } = analyze(
-    wholeTakes.map(item => item.plane), display.geometry.indexRoot, closeTakes.map(item => item.plane), true);
-  const hand = $("hand").value;
-  const handReport = {
-    version: 1,
-    knowledge_version: knowledge.version,
-    input: wholeTakes[0].input,
-    ...(wholeTakes[0].capture_mode && { capture_mode: wholeTakes[0].capture_mode }),
-    frames_analyzed: wholeTakes.reduce((total, item) => total + item.frames_analyzed, 0),
-    captures_analyzed: wholeTakes.length,
-    ...(closeTakes.length && { close_up: {
-      input: closeTakes[0].input,
-      frames_analyzed: closeTakes.reduce((total, item) => total + item.frames_analyzed, 0),
-      captures_analyzed: closeTakes.length,
-    } }),
-    hand_selected: hand,
-    dominant_hand: $("dominant").value || null,
-    theme: $("theme").value,
-  };
-  handReport.features = features;
-  handReport.overall_reading = overallReading(knowledge, features);
-  handReport.readings = topicReadings(knowledge.topics, features);
-  const { canvas, landmarks, geometry } = valid[0];
-  const lastFrame = { canvas: { width: canvas.width, height: canvas.height }, landmarks, geometry };
-  records.set(hand, { display, wholeTakes, closeTakes, detail: detail ? valid[0] : previous?.detail,
-    lastFrame, lastWasDetail: detail, paths, branches, knowledge, handReport });
-  const next = nextCapture(features, wholeTakes.length + closeTakes.length, detail);
-  if (next && input === "camera" && stream?.active) {
-    displayedHand = hand;
-    captureDetail = next.detail;
-    setGuidance(next);
-    updateCaptureTitle();
-    renderProgress();
-    setStage("camera");
-    $("status").textContent = next.instruction;
-    void startAutoCapture();
-    return;
-  }
-  closeCamera();
-  setGuidance(null);
-  captureDetail = false;
-  showReading(hand);
-  if (!records.has("LEFT")) $("hand").value = "LEFT";
-  else if (!records.has("RIGHT")) $("hand").value = "RIGHT";
-  updateCaptureTitle();
-  const both = records.size === 2;
-  const confirmed = Object.values(features).filter(line => line.matching_close_captures > 0).length;
-  $("status").textContent = !next ? "6線を確認しました。撮影を終了しました。" : detail ? (confirmed ? `アップ写真で${confirmed}本の線を確認しました。` :
-    "アップ写真では線を確認できませんでした。全体写真から確認できた結果を表示しています。") :
-    Object.keys(paths).length ? `${handNames[hand]}の全体写真を${wholeTakes.length}回分解析しました。${!both && wholeTakes.length < 3 ? "別の写真を追加すると線を照合できます。" : ""}` :
-    "線がはっきりしないか、写真間で一致しませんでした。光の当たり方を変えて写真を追加してください。";
-  $("result-title").focus();
+// ---------- 画面 ----------
+function show(id) {
+  document.querySelectorAll('.screen').forEach((s) => s.removeAttribute('data-active'));
+  $('#screen-' + id).setAttribute('data-active', '');
+  window.scrollTo({ top: 0, behavior: 'instant' in window ? 'instant' : 'auto' });
+  $('#progress').classList.toggle('show', ['capture', 'review', 'question'].includes(id));
+  if (id !== 'capture') state.capture?.stop();
 }
 
 function renderProgress() {
-  for (const [hand, id] of [["RIGHT", "right-progress"], ["LEFT", "left-progress"]]) {
-    const record = records.get(hand);
-    const status = !record ? "未撮影" : `全体${record.wholeTakes.length}回${record.closeTakes.length ? `・アップ${record.closeTakes.length}回` : ""}`;
-    $(id).textContent = `${handNames[hand]}・${status}`;
-    $(id).classList.toggle("complete", Boolean(record));
-  }
+  $('#progress').innerHTML = STEPS.map((s, i) => {
+    let cls = '', style = '';
+    if (s.type === 'cap' && state.hands[s.which]) { cls = 'done'; style = `background:${s.which === 'innate' ? '#B9A8D6' : '#E8A6B8'}`; }
+    if (s.type === 'cap' && s.which === 'acquired' && state.skipped && i < state.step) { cls = 'done'; style = 'background:rgba(107,90,82,.2)'; }
+    if (s.type === 'q' && state.answers[s.q]) { cls = 'done'; style = 'background:var(--gold)'; }
+    if (i === state.step) cls += ' now';
+    return `<i class="${cls}" style="${style}"></i>`;
+  }).join('');
 }
 
-function showReading(hand) {
-  const record = records.get(hand);
-  if (!record) return;
-  displayedHand = hand;
-  report = record.handReport;
-  render(record.knowledge);
-  setStage("result");
-  showReview("diagram");
+/** 生まれ持った手（利き手と反対）・利き手が、左右どちらか */
+function handOf(which, dominant = state.profile.dominant) {
+  const dom = dominant === 'L' ? 'LEFT' : 'RIGHT';
+  const other = dom === 'LEFT' ? 'RIGHT' : 'LEFT';
+  return which === 'acquired' ? dom : other;
+}
+
+function next() {
+  state.step++;
+  if (state.step >= STEPS.length) return brew();
+  const s = STEPS[state.step];
+  if (s.type === 'cap') renderCapture(s.which);
+  else renderQuestion(s.q);
   renderProgress();
-  $("hand-picker").hidden = records.size !== 2;
-  $("show-right").setAttribute("aria-pressed", String(hand === "RIGHT"));
-  $("show-left").setAttribute("aria-pressed", String(hand === "LEFT"));
-  $("next-hand").hidden = records.size !== 1;
-  $("next-hand").textContent = records.has("RIGHT") ? "左手の撮影へ" : "右手の撮影へ";
-  $("add-photo").textContent = `${handNames[hand]}の全体写真を追加`;
-  $("close-up").textContent = record.detail ? "アップ写真を追加" : `${handNames[hand]}のアップ撮影へ`;
-  const next = nextCapture(report.features, record.wholeTakes.length + record.closeTakes.length, record.lastWasDetail);
-  $("next-capture-guide").hidden = !next;
-  $("guided-next").hidden = !next;
-  $("next-capture-guide").textContent = next ? `次の撮影：${next.instruction}` : "";
-  renderComparison();
-  renderCalendar();
-  $("results").hidden = false;
 }
 
-function currentCalendar() {
-  return calendarReading($("birthdate").value, $("birthtime").value);
-}
+// ---------- はじめの質問（1ページずつ） ----------
+const PROFILE_PAGES = [
+  { key: 'name', title: 'お名前を教えてください', lead: 'ニックネームでも大丈夫です。鑑定結果の呼びかけと、この端末の記録に使います。' },
+  { key: 'dominant', title: '利き手はどちらですか？', lead: '手相では、利き手と反対の手に<em>生まれ持った資質</em>が、利き手に<em>これまでに育てた自分</em>が表れるといわれます。' },
+  { key: 'theme', title: 'いちばん気になることは？', lead: '選んだテーマの読み方を、結果のはじめにお届けします。' },
+  { key: 'birthday', title: '生年月日を教えてください', lead: '手相と合わせて、生まれた日の暦（干支・星座）も読みます。<br>わからない・答えたくない場合はとばせます。' },
+];
 
-function renderCalendar() {
-  const calendar = currentCalendar();
-  $("calendar-result").hidden = !calendar || !report;
-  if (!calendar || !report) return;
-  const { pillars, sun_sign: sign, eastern_theme: east, western_theme: west } = calendar;
-  const values = [
-    ["年柱", pillars.year ?? "境界のため保留"],
-    ["月柱", pillars.month ?? "境界のため保留"],
-    ["日柱", pillars.day],
-    ["時柱", pillars.hour ?? "出生時刻未入力"],
-    ["太陽星座", sign ?? "境界のため保留"],
-  ];
-  $("calendar-values").replaceChildren(...values.map(([label, value]) => {
-    const term = document.createElement("dt");
-    term.textContent = label;
-    const detail = document.createElement("dd");
-    detail.textContent = value;
-    const entry = document.createElement("div");
-    entry.append(term, detail);
-    return entry;
-  }));
-  const topicId = { work: "career", people: "love", daily: "wealth" }[report.theme] ?? "future";
-  const topic = report.readings.find(item => item.id === topicId && item.evidence) ??
-    report.readings.find(item => item.evidence);
-  const symbols = `四柱推命の日干「${pillars.day[0]}」（${calendar.day_element}）を「${east}」という象徴で読みます。` +
-    (sign ? ` 星占いでは${sign}（${calendar.sun_element}）を「${west}」という視点で読みます。` : "");
-  const palm = topic ? ` ${handNames[report.hand_selected]}の「${topic.evidence.label}」は、${topic.title}の鑑定にも反映されています。` : "";
-  $("calendar-summary").textContent = symbols + palm;
-  $("calendar-note").textContent = "日本標準時・太陽黄経の近似で計算した、伝統的な占いの読み方です。" +
-    (calendar.boundary_uncertain ? " 節気や星座の切り替わりに近いため、一部の項目を保留しています。" : "");
-}
-
-function renderComparison() {
-  $("comparison").hidden = records.size !== 2;
-  if (records.size !== 2) return;
-  const rows = compareHands(records.get("RIGHT").handReport, records.get("LEFT").handReport);
-  $("comparison-rows").replaceChildren(...rows.map(line => {
-    const row = document.createElement("tr");
-    const title = document.createElement("th");
-    title.scope = "row";
-    title.textContent = line.title;
-    row.append(title);
-    for (const value of [line.right, line.left, line.difference == null ? null : Math.abs(line.difference)]) {
-      const cell = document.createElement("td");
-      cell.textContent = value == null ? "保留" : value.toFixed(2);
-      row.append(cell);
-    }
-    return row;
-  }));
-}
-
-function showReview(view) {
-  const record = records.get(displayedHand);
-  if (!record || (view === "detail" && !record.detail)) return;
-  const { display, detail, paths, branches } = record;
-  const canvas = $("review");
-  if (view === "diagram") {
-    drawDiagram(canvas, displayedHand, paths, branches);
-    canvas.setAttribute("aria-label", "検出した掌線を色分けして描いた手のひらの模式図");
-    $("caption").textContent = "検出した線を手のひらの図に描き直しています。";
+function renderProfile(i) {
+  state.pstep = i;
+  const page = PROFILE_PAGES[i];
+  $('#pStep').textContent = `はじめに ${i + 1} / ${PROFILE_PAGES.length}`;
+  $('#pDots').innerHTML = PROFILE_PAGES.map((_, k) => `<i class="${k < i ? 'done' : k === i ? 'now' : ''}"></i>`).join('');
+  $('#pTitle').textContent = page.title;
+  $('#pLead').innerHTML = page.lead;
+  const body = $('#pBody');
+  const go = () => setTimeout(() => (i + 1 < PROFILE_PAGES.length ? renderProfile(i + 1) : startBreath()), 420);
+  if (page.key === 'name') {
+    const p = state.profile;
+    body.innerHTML = `
+      <form class="nick" id="nickForm" autocomplete="off">
+        <input id="nickname" type="text" maxlength="12" placeholder="例）さくら" autocomplete="nickname" aria-label="お名前（ニックネーム・任意）" value="${esc(p.name)}">
+        <button class="btn btn-primary" type="submit">${p.name ? '次へ' : '次へ（空欄でもOK）'}</button>
+      </form>`;
+    const input = $('#nickname');
+    input.addEventListener('input', () => { body.querySelector('button').textContent = input.value.trim() ? '次へ' : '次へ（空欄でもOK）'; });
+    $('#nickForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      state.profile.name = input.value.trim();
+      input.blur();
+      Sound.play(0, 0.5);
+      renderProfile(1);
+    });
+    if (matchMedia('(pointer: fine)').matches) setTimeout(() => input.focus(), 50);
+  } else if (page.key === 'birthday') {
+    body.innerHTML = `
+      <form class="birth" id="birthForm">
+        <input id="birthday" type="date" min="1900-01-01" max="${new Date().toISOString().slice(0, 10)}" value="${esc(state.profile.birthday)}" aria-label="生年月日">
+        <div class="row">
+          <button class="btn btn-primary" type="submit">次へ</button>
+          <button class="btn btn-ghost" type="button" id="skipBirth">とばす</button>
+        </div>
+      </form>`;
+    $('#birthForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const v = $('#birthday').value;
+      state.profile.birthday = calendarReading(v) ? v : '';
+      Sound.play(3, 0.5);
+      go();
+    });
+    $('#skipBirth').addEventListener('click', () => { state.profile.birthday = ''; go(); });
   } else {
-    drawPhoto(canvas, view === "detail" ? detail : display, paths, branches, $("monochrome").checked);
-    canvas.setAttribute("aria-label", "撮影画像の上に検出した掌線を色分けして表示");
-    $("caption").textContent = view === "detail" ? "アップ写真に掌線の候補を重ねています。" : "全体写真に掌線の候補を重ねています。";
-  }
-  for (const option of ["diagram", "photo", "detail"]) {
-    $("view-" + option).setAttribute("aria-pressed", String(view === option));
-  }
-  $("view-detail").hidden = !detail;
-  $("line-legend").replaceChildren(...Object.keys(paths).map(name => {
-    const item = document.createElement("li");
-    item.style.setProperty("--line", colors[name]);
-    item.textContent = allLineNames[name];
-    return item;
-  }));
-  $("line-legend").hidden = !$("line-legend").children.length;
-}
-
-const zones = {
-  WRIST: "手首付近", MID_PALM: "掌の中ほど", LOWER_PALM: "掌の下部",
-  HORIZONTAL: "掌を横切る方向", LOWER_ULNAR: "小指側の掌下部",
-  UNDER_INDEX: "人差し指側", BETWEEN_INDEX_MIDDLE: "人差し指と中指の間",
-  UNDER_MIDDLE: "中指の下", UNASSESSED: "到達領域を特定できません",
-  UNDER_RING: "薬指側", UNDER_LITTLE: "小指側",
-};
-const forks = { WRITERS_FORK: "終点の二股候補", FORK_OUTWARD: "小指側への分岐候補", FORK_INWARD: "親指側への分岐候補" };
-const percent = value => `${Math.round(value * 100)}%`;
-
-function lineMeasurements(key, data) {
-  const details = document.createElement("details");
-  const summary = document.createElement("summary");
-  summary.textContent = "測定値と検出状態";
-  const list = document.createElement("dl");
-  const entries = [
-    ["始点・終点", `${data.start_norm.join(", ")} → ${data.end_norm.join(", ")}（掌の正規化座標）`],
-    ["始点・終点の角度", `${Math.round(data.start_angle_degrees)}° → ${Math.round(data.end_angle_degrees)}°`],
-    ["曲がりの幅", `始点と終点を結ぶ直線から最大 ${data.curvature_score.toFixed(2)}`],
-    ["分岐", forks[data.branch_type] ?? (key === "heart_line" || Object.hasOwn(secondaryLineNames, key) ? "判定対象外" : "候補を確定できません")],
-    ["線の見え方", `濃淡差を確認できた区間 ${percent(data.coverage)} ／ 最長の見えにくい区間 ${percent(data.longest_weak_run_ratio)}`],
-  ];
-  entries.push(["全体写真で確認", `${data.examined_captures}回中${data.matching_captures}回`]);
-  if (data.search_mode === "RECOVERY") entries.push(["検出経路", "位置を変えた再探索で確認"]);
-  if (report.close_up) entries.push(["アップ写真で確認", `${report.close_up.captures_analyzed}回中${data.matching_close_captures}回`]);
-  if (data.branch_length_norm != null) entries.push(["分岐の長さ", data.branch_length_norm.toFixed(2)]);
-  if (data.start_gap_norm != null) entries.push(
-    ["生命線との始点の間隔", data.start_gap_norm.toFixed(2)],
-    ["生命線と重なる区間", data.start_overlap_distance.toFixed(2)]);
-  if (key === "life_line") entries.push(["掌の横方向への張り出し", data.max_x.toFixed(2)]);
-  if (key === "heart_line") entries.push(["中ほどから終点への上がり幅", data.upward_turn.toFixed(2)]);
-  for (const [label, value] of entries) {
-    const term = document.createElement("dt");
-    const definition = document.createElement("dd");
-    term.textContent = label;
-    definition.textContent = value;
-    list.append(term, definition);
-  }
-  details.append(summary, list);
-  return details;
-}
-
-function readingSections(reading) {
-  const sections = [];
-  for (const [key, label] of [
-    ["interpretation", "鑑定内容"], ["outlook", "今後の流れ"], ["recommendation", "おすすめ"],
-  ]) {
-    if (!reading[key]) continue;
-    const block = document.createElement("div");
-    block.className = "reading-section";
-    const heading = document.createElement("p");
-    heading.className = "reading-label";
-    heading.textContent = label;
-    const copy = document.createElement("p");
-    copy.textContent = reading[key];
-    block.append(heading, copy);
-    if (key === "interpretation" && reading.observations?.length) {
-      const details = document.createElement("ul");
-      details.className = "reading-observations";
-      for (const observation of reading.observations) {
-        const item = document.createElement("li");
-        const title = document.createElement("strong");
-        title.textContent = `${observation.label}　`;
-        item.append(title, observation.interpretation);
-        details.append(item);
-      }
-      block.append(details);
-    }
-    sections.push(block);
-  }
-  return sections;
-}
-
-function renderTopics(readings) {
-  $("topics").replaceChildren(...readings.map(reading => {
-    const card = document.createElement("article");
-    card.className = "topic";
-    const heading = document.createElement("h4");
-    heading.textContent = reading.title;
-    const evidence = document.createElement("p");
-    evidence.className = "metric";
-    evidence.textContent = reading.evidence ? `参照した特徴 ／ ${reading.evidence.label}` : "この写真で確認できる特徴からは、鑑定を保留しました。";
-    card.append(heading, evidence, ...readingSections(reading));
-    if (reading.limitation) {
-      const note = document.createElement("p");
-      note.className = "metric";
-      note.textContent = reading.limitation;
-      card.append(note);
-    }
-    return card;
-  }));
-}
-
-function render(knowledge) {
-  const { features, captures_analyzed: count, hand_selected: hand, dominant_hand: dominant } = report;
-  const relation = dominant ? dominant === "BOTH" ? "・両利き" : hand === dominant ? "・利き手" : "・利き手と反対" : "";
-  const material = `全体 ${count}回` + (report.close_up ? ` ＋ アップ ${report.close_up.captures_analyzed}回` : "");
-  $("result-context").textContent = `${handNames[hand]}${relation} ／ ${material} ／ 伝統的な手相の読み方`;
-  $("capture-evidence").textContent = "1回以上の撮影で確認できた線を鑑定しています。";
-  const overall = report.overall_reading;
-  $("overall-summary").replaceChildren(...readingSections(overall));
-  if (!overall.interpretation) $("overall-summary").textContent = "写真から全体運の読み方に使える特徴を確認できませんでした。";
-  $("overall-evidence").hidden = overall.status !== "INTERPRETED";
-  $("overall-evidence").textContent = `参照した線 ／ ${overall.evidence.map(item => item.label).join("・")}`;
-  const namedLines = Object.entries({ ...lineNames, ...secondaryLineNames });
-  const pending = namedLines.filter(([key]) => features[key].status !== "DETECTED").map(([, name]) => name);
-  $("six-line-summary").textContent = pending.length ?
-    `確認した線 ${6 - pending.length} / 6 ・ 判定保留 ${pending.join("、")}。光の向きを変え、アップ写真を追加できます。` :
-    "6 / 6 線を確認しました。";
-  $("lines").replaceChildren();
-  $("secondary-lines").replaceChildren();
-  for (const [key, name] of namedLines) {
-    const supplementary = Object.hasOwn(secondaryLineNames, key);
-    const data = features[key];
-    const row = document.createElement("article");
-    row.className = "line";
-    row.style.setProperty("--line", colors[key]);
-    const title = document.createElement("h3");
-    title.textContent = supplementary ? `${name}の候補` : name;
-    const detail = document.createElement("div");
-    const copy = document.createElement("p");
-    if (data.status === "DETECTED") {
-      copy.textContent = lineReading(knowledge.rules[key], data) || "線の候補が見つかりました。表示された形を観察してみましょう。";
-      const metrics = document.createElement("p");
-      metrics.className = "metric";
-      metrics.textContent = `正規化した線の長さ ${data.length_norm.toFixed(2)} ／ 終点 ${zones[data.end_zone]}`;
-      detail.append(copy, metrics, lineMeasurements(key, data));
-    } else {
-      copy.textContent = "写真からは、線の形を判定できませんでした。";
-      detail.append(copy);
-    }
-    row.append(title, detail);
-    $(supplementary ? "secondary-lines" : "lines").append(row);
-  }
-  renderTopics(report.readings);
-  $("special").hidden = features.special_marks.transverse_crease !== "CANDIDATE";
-  $("special").textContent = "掌を横切る一本の線が、合流した線（ますかけ線）の候補です。伝統的な手相では、一つのことに打ち込む姿勢の象徴とされます。";
-}
-
-$("download").addEventListener("click", () => {
-  if (!report) return;
-  const link = document.createElement("a");
-  const hands = Object.fromEntries([...records].map(([hand, record]) => [hand, record.handReport]));
-  const result = records.size === 2 ? { version: 2, hands, comparison: compareHands(hands.RIGHT, hands.LEFT) } : report;
-  const calendar = currentCalendar();
-  const output = calendar ? { ...result, calendar_reading: calendar } : result;
-  const url = URL.createObjectURL(new Blob([JSON.stringify(output, null, 2)], {type: "application/json"}));
-  link.href = url;
-  link.download = "palm-reading.json";
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-});
-
-$("references").addEventListener("click", async () => {
-  if (!$("library").open) $("library").showModal();
-  $("sources").textContent = "読み込んでいます…";
-  try {
-    const { sources } = await getLibrary();
-    $("sources").replaceChildren(...sources.map(source => {
-      const li = document.createElement("li");
-      const link = document.createElement("a");
-      link.href = source.url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.textContent = source.title;
-      const detail = document.createElement("div");
-      detail.textContent = source.application;
-      li.append(link, detail);
-      return li;
+    const opts = page.key === 'dominant'
+      ? DOMINANT.map((d) => ({ v: d.id, label: d.label, inner: `<b class="glyph">${d.glyph}</b>` }))
+      : THEMES.map((t) => ({ v: t.id, label: t.label, inner: icon(t.icon) }));
+    body.innerHTML = `<div class="cards p-cards ${page.key}">${opts.map((o, k) => `
+      <button class="card-opt ${state.profile[page.key] === o.v ? 'chosen' : ''}" data-v="${o.v}">
+        <span class="icon-wrap" style="--ic:${TINTS[k % TINTS.length]}">${o.inner}</span><span>${o.label}</span>
+      </button>`).join('')}</div>`;
+    body.querySelectorAll('.card-opt').forEach((b, k) => b.addEventListener('click', () => {
+      state.profile[page.key] = b.dataset.v;
+      body.querySelectorAll('.card-opt').forEach((x) => x.classList.toggle('chosen', x === b));
+      Sound.play(k + 1, 0.6);
+      go();
     }));
-  } catch {
-    $("sources").textContent = "参考文献を読み込めませんでした。閉じて再度お試しください。";
   }
-});
+  $('#pBack').textContent = i === 0 ? 'トップへもどる' : 'もどる';
+  show('profile');
+}
+
+function startBreath() {
+  show('breath');
+  const txt = $('#breathText');
+  txt.textContent = '吸って…';
+  const t1 = setTimeout(() => { txt.textContent = '吐いて…'; }, 4000);
+  const t2 = setTimeout(go, 8000);
+  function go() { clearTimeout(t1); clearTimeout(t2); state.step = -1; next(); }
+  $('#skipBreath').onclick = go;
+}
+
+// ---------- 撮影 ----------
+function ensureModel() {
+  state.modelPromise ??= loadModel().then((m) => { state.model = m; return m; }).catch((e) => { state.modelPromise = null; throw e; });
+  return state.modelPromise;
+}
+
+function renderCapture(which) {
+  const hand = handOf(which);
+  const k = state.knowledge?.hands || {};
+  $('#capLayer').textContent = which === 'innate' ? '1 / 2 ・ 生まれ持った手' : '2 / 2 ・ 利き手';
+  $('#capTitle').textContent = `${HAND_JA[hand]}の手のひらを撮りましょう`;
+  $('#capStory').innerHTML = `${esc(which === 'innate' ? k.innate : k.acquired)}<br>枠の中に手のひらを向けて、少しのあいだ止めてください。条件がそろうと<em>自動で撮影</em>します。`;
+  $('#skipHand').hidden = which !== 'acquired';
+  $('#capStatus').textContent = '';
+  $('#vfIdle').hidden = false;
+  $('#vfMsg').hidden = true;
+  $('#holdRing').classList.remove('show');
+  $('#shutterBtn').hidden = true; $('#flipBtn').hidden = true;
+  $('#camBtn').hidden = false; $('#camBtn').disabled = false; $('#camBtn').textContent = 'カメラをひらく';
+  $('#nativeCamBtn').hidden = !matchMedia('(pointer: coarse)').matches;
+  $('#video').classList.remove('live');
+  document.querySelectorAll('#checks li').forEach((li) => li.classList.remove('ok', 'ng'));
+  // 置き方の見本（線なしの手）
+  const host = $('#vfHand');
+  host.innerHTML = '<canvas></canvas>';
+  drawPalm(host.firstChild, {}, {}, { hand, scale: 0.6 });
+  if (state.capture) state.capture.expectedHand = hand;
+  show('capture');
+  ensureModel().catch((e) => { $('#capStatus').textContent = e.message; });
+}
+
+function setChecks(checks) {
+  document.querySelectorAll('#checks li').forEach((li) => {
+    const v = checks ? checks[li.dataset.k] : undefined;
+    li.classList.toggle('ok', v === true);
+    li.classList.toggle('ng', v === false);
+  });
+}
+
+async function openCamera(facing) {
+  const btn = $('#camBtn');
+  btn.disabled = true; btn.textContent = '準備しています…';
+  $('#capStatus').textContent = '手の検出モデルを読み込んでいます…';
+  try {
+    const model = await ensureModel();
+    const hand = handOf(STEPS[state.step].which);
+    state.capture ??= createCapture({
+      video: $('#video'), overlay: $('#overlay'), model, expectedHand: hand,
+      onStatus: ({ checks, message, hold, detected, shooting }) => {
+        if (checks !== null) setChecks(checks);
+        const msg = $('#vfMsg');
+        msg.hidden = !message; msg.textContent = message || '';
+        $('#holdRing').classList.toggle('show', hold > 0);
+        $('#holdRing .arc').style.strokeDashoffset = String(119.4 * (1 - hold));
+        if (shooting) $('#capStatus').textContent = '';
+        else if (!detected) $('#capStatus').textContent = '';
+      },
+      onShutter: () => {
+        const f = $('#flash'); f.classList.remove('go'); void f.offsetWidth; f.classList.add('go');
+        Sound.shutter();
+      },
+      onCaptured: (out) => toReview(out),
+      onError: (e) => { $('#capStatus').textContent = e.message || '撮影できませんでした'; },
+    });
+    state.capture.expectedHand = hand;
+    const pref = facing || (matchMedia('(pointer: coarse)').matches ? 'environment' : 'user');
+    const info = await state.capture.start(pref);
+    $('#video').classList.add('live');
+    $('#vfIdle').hidden = true;
+    btn.hidden = true;
+    $('#shutterBtn').hidden = false;
+    $('#flipBtn').hidden = info.devices < 2;
+    $('#capStatus').textContent = info.facing === 'user'
+      ? '画面に向けて手のひらを見せてください。'
+      : 'もう一方の手でスマートフォンを持ち、手のひらを上から写してください。';
+  } catch (e) {
+    btn.disabled = false; btn.textContent = 'カメラをひらく';
+    const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
+    $('#capStatus').textContent = denied
+      ? 'カメラを使えませんでした。ブラウザの設定でカメラを許可するか、「画像から選ぶ」をお使いください。'
+      : (e.message || 'カメラを起動できませんでした。「画像から選ぶ」もお使いいただけます。');
+  }
+}
+
+async function useFile(file) {
+  if (!file) return;
+  const hand = handOf(STEPS[state.step].which);
+  $('#capStatus').textContent = '写真を読みとっています…';
+  try {
+    const model = await ensureModel();
+    state.capture?.stop();
+    const out = await analyzeImageFile(file, model, hand);
+    toReview(out);
+  } catch (e) {
+    $('#capStatus').textContent = e.message || '写真を読みとれませんでした';
+  }
+}
+
+// ---------- 撮影の確認 ----------
+function toReview(out) {
+  const which = STEPS[state.step].which;
+  const hand = handOf(which);
+  const code = encodeHand(out.det);
+  const decoded = decodeHand(code);
+  state.pending = { which, hand, code, decoded, photo: out.photo, quality: out.quality, warnings: out.warnings || [] };
+  state.view = 'photo';
+  $('#revLayer').textContent = `${which === 'innate' ? '生まれ持った手' : '利き手'}（${HAND_JA[hand]}）`;
+  const f = decoded.features;
+  const primary = ['heart_line', 'head_line', 'life_line'].filter((k) => f[k]?.status === 'DETECTED').length;
+  const all = LINE_KEYS.filter((k) => f[k]?.status === 'DETECTED').length;
+  let story = primary === 3
+    ? `基本の3本（感情線・頭脳線・生命線）を読みとれました。ほかに ${all - 3} 本の線が見つかっています。`
+    : primary === 2
+      ? '基本の3本のうち2本を読みとれました。このまま進んでも、撮り直しても大丈夫です。'
+      : '線をうまく読みとれませんでした。明るい場所で、手のひらを少しすぼめて撮り直すと読みやすくなります。';
+  if (decoded.paths.transverse) story += '<br>感情線と頭脳線がつながった<em>ますかけ線</em>の候補があります。';
+  if (state.pending.warnings.length) story += `<br><small>${state.pending.warnings.map(esc).join('／')}</small>`;
+  $('#revStory').innerHTML = story;
+  $('#revLines').innerHTML = [...LINE_KEYS, 'transverse'].filter((k) => k !== 'transverse' || decoded.paths.transverse).map((k) => {
+    const on = Boolean(decoded.paths[k]);
+    const conf = on && f[k] ? `${Math.round((f[k].confidence ?? 0.5) * 100)}%` : on ? '' : '見つからず';
+    return `<li class="${on ? '' : 'off'}" style="--c:${LINE_COLORS[k]}"><i></i>${LINE_LABELS[k]}<small>${conf}</small></li>`;
+  }).join('');
+  const q = out.quality || {};
+  $('#revMeta').textContent = `鮮明さ ${q.sharpness ?? '-'} ・ 重ねた写真 ${q.frames ?? 1}枚 ・ ％は線の確からしさ`;
+  $('#acceptBtn').textContent = primary >= 2 ? 'この手で進む' : 'このまま進む';
+  drawReview();
+  Sound.chord([0, 2, 4]);
+  show('review');
+}
+
+function drawReview() {
+  const p = state.pending;
+  if (!p) return;
+  drawPalm($('#revCanvas'), p.decoded.paths, p.decoded.branches, { hand: p.hand, photo: state.view === 'photo' ? p.photo : null, scale: 1 });
+  document.querySelectorAll('#revToggle button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === state.view)));
+}
+
+function acceptHand() {
+  const p = state.pending;
+  state.hands[p.which] = { code: p.code, decoded: p.decoded, photo: p.photo, hand: p.hand };
+  if (p.which === 'acquired') state.skipped = false;
+  state.pending = null;
+  Sound.play(5, 0.7);
+  next();
+}
+
+// ---------- 問い ----------
+const HISTORY_KEY = 'tenohira:asked';
+const recentAsked = () => { try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]'); } catch { return []; } };
+function rememberAsked(ids) {
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify([...ids, ...recentAsked().filter((x) => !ids.includes(x))].slice(0, 9))); } catch { /* noop */ }
+}
+const shuffle = (a) => { const r = [...a]; for (let i = r.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [r[i], r[j]] = [r[j], r[i]]; } return r; };
+const features = (which) => state.hands[which]?.decoded.features || null;
+
+function renderQuestion(qid) {
+  const slots = ['q1', 'q2', 'q3'];
+  const sig = JSON.stringify([state.hands.innate?.code, state.hands.acquired?.code, slots.slice(0, slots.indexOf(qid)).map((k) => state.answers[k])]);
+  let view = state.qviews[qid];
+  if (!view || view.sig !== sig) {
+    const sel = chooseQuestion(qid, { innate: features('innate'), acquired: features('acquired'), answers: state.answers }, { rand: Math.random, recent: recentAsked() });
+    const leads = ADAPT_LEAD[qid];
+    view = state.qviews[qid] = { sig, q: sel.question, order: shuffle(sel.question.options),
+      lead: leads[Math.floor(Math.random() * leads.length)](sel.top[0].label, sel.top[1].label) };
+  }
+  const q = view.q;
+  $('#qTitle').textContent = q.title;
+  $('#qLead').innerHTML = `${esc(view.lead)}<br>${esc(q.lead)}`;
+  $('#qCards').innerHTML = view.order.map((o, i) => `
+    <button class="card-opt ${state.answers[qid] === `${q.id}.${o.id}` ? 'chosen' : ''}" data-id="${q.id}.${o.id}">
+      <span class="icon-wrap" style="--ic:${TINTS[i % TINTS.length]}">${icon(o.icon)}</span><span>${esc(o.label)}</span>
+    </button>`).join('');
+  $('#qCards').querySelectorAll('.card-opt').forEach((b, i) => b.addEventListener('click', () => {
+    state.answers[qid] = b.dataset.id;
+    b.classList.add('chosen');
+    Sound.play(i + 2, 0.7);
+    setTimeout(next, 460);
+  }));
+  show('question');
+}
+
+// ---------- 鑑定中 ----------
+async function brew() {
+  show('brew');
+  const orb = $('#brewOrb');
+  ['#E8A6B8', '#B9A8D6', '#F2C36B', '#8FC4A2'].forEach((c, k) => orb.style.setProperty('--o' + (k + 1), c));
+  Ambient.swirl(true);
+  Sound.chord([0, 2, 4, 7]);
+  const msgs = ['線の長さと向きを測っています…', '両手のちがいを比べています…', '答えてくれた問いを重ねています…', 'あなたの手相をまとめています…'];
+  let i = 0;
+  const el = $('#brewStep');
+  el.textContent = msgs[0];
+  const iv = setInterval(() => {
+    i++;
+    if (i < msgs.length) { el.style.opacity = 0; setTimeout(() => { el.textContent = msgs[i]; el.style.opacity = 1; }, 300); }
+  }, 950);
+  const today = new Date();
+  const date = new Date(today.getFullYear(), today.getMonth(), 15);
+  state.hash = SH.encode({ profile: state.profile, innateCode: state.hands.innate.code, acquiredCode: state.hands.acquired?.code, answers: state.answers, date });
+  rememberAsked(['q1', 'q2', 'q3'].map((k) => String(state.answers[k] || '').split('.')[0]).filter(Boolean));
+  history.replaceState(null, '', '#' + state.hash);
+  await knowledgeReady;
+  // 保存した文字列から組み立て直して鑑定（あとで URL・記録から開いても同じ結果）
+  const saved = SH.decode(state.hash);
+  state.result = runDiagnosis(saved);
+  state.restored = false;
+  state.own = true;
+  let saveState = null;
+  if (state.profile.name) saveState = await SH.saveReading({ name: state.profile.name, hash: state.hash, summary: summaryOf(state.result) }).catch(() => null);
+  setTimeout(() => {
+    clearInterval(iv);
+    Ambient.swirl(false);
+    renderResult(state.result, saveState);
+  }, 3800);
+}
+
+function runDiagnosis(saved) {
+  const innate = decodeHand(saved.innateCode);
+  const acquired = saved.acquiredCode ? decodeHand(saved.acquiredCode) : null;
+  const result = diagnose({
+    innate: innate.features, acquired: acquired?.features || null, answers: saved.answers,
+    profile: saved.profile, date: saved.date, code: `${saved.innateCode}.${saved.acquiredCode || 0}`,
+  }, state.knowledge);
+  result.saved = saved;
+  result.palms = {
+    innate: { ...innate, hand: handOf('innate', saved.profile.dominant), code: saved.innateCode },
+    acquired: acquired ? { ...acquired, hand: handOf('acquired', saved.profile.dominant), code: saved.acquiredCode } : null,
+  };
+  return result;
+}
+
+const summaryOf = (r) => ({ type: r.archetype.name, future: r.future.title, color: r.lucky.color.hex });
+
+// ---------- 保存（URL）からの復元 ----------
+async function restoreFromHash(hash) {
+  const saved = SH.decode(hash);
+  if (!saved) return false;
+  try { decodeHand(saved.innateCode); if (saved.acquiredCode) decodeHand(saved.acquiredCode); } catch { return false; }
+  await knowledgeReady;
+  state.hash = String(hash).replace(/^#/, '');
+  state.profile = { ...saved.profile };
+  state.answers = { ...saved.answers };
+  state.hands = { innate: null, acquired: null };
+  state.step = STEPS.length;
+  state.restored = true;
+  state.own = (await SH.listPeople()).some((p) => p.readings.some((r) => r.h === state.hash));
+  history.replaceState(null, '', '#' + state.hash);
+  state.result = runDiagnosis(saved);
+  renderResult(state.result, null);
+  return true;
+}
+
+// ---------- 結果 ----------
+const stars = (n) => '★'.repeat(n) + `<span class="off">${'★'.repeat(5 - n)}</span>`;
+
+function radarSVG(traits) {
+  const cx = 150, cy = 150, R = 100, n = traits.length;
+  const pt = (i, r) => { const a = -Math.PI / 2 + (i / n) * Math.PI * 2; return [cx + Math.cos(a) * r, cy + Math.sin(a) * r]; };
+  let grid = '';
+  [0.25, 0.5, 0.75, 1].forEach((k) => { grid += `<polygon points="${traits.map((_, i) => pt(i, R * k).join(',')).join(' ')}" fill="none" stroke="rgba(107,90,82,.15)"/>`; });
+  const axes = traits.map((_, i) => `<line x1="${cx}" y1="${cy}" x2="${pt(i, R)[0]}" y2="${pt(i, R)[1]}" stroke="rgba(107,90,82,.15)"/>`).join('');
+  const shape = traits.map((t, i) => pt(i, (R * t.v) / 100).join(',')).join(' ');
+  const labels = traits.map((t, i) => { const [x, y] = pt(i, R + 24); return `<text x="${x}" y="${y}" text-anchor="middle" dominant-baseline="middle">${t.label} ${t.v}</text>`; }).join('');
+  return `<svg class="radar" viewBox="-40 -6 380 312" role="img" aria-label="5つの特性">
+    <defs><linearGradient id="rg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#E8B4B8"/><stop offset="1" stop-color="#B6A8D0"/></linearGradient></defs>
+    ${grid}${axes}<polygon class="shape" points="${shape}" fill="url(#rg)" fill-opacity=".55" stroke="#C98B8B" stroke-width="1.5"/>${labels}</svg>`;
+}
+
+function lineList(cards) {
+  return cards.map((c) => `
+    <li class="line-item ${c.detected ? '' : 'off'}" style="--c:${LINE_COLORS[c.key]}">
+      <header><i></i><b>${c.name}</b><small>${c.detected ? `${c.shape}${c.fork ? '・枝分かれ' : ''}` : '見つからず'}</small></header>
+      ${c.detected ? `<div class="mini-bars"><span>長さ</span><span class="bar"><i data-w="${c.length}"></i></span><span>濃さ</span><span class="bar"><i data-w="${c.clarity}"></i></span></div>` : ''}
+      <p>${esc(c.text)}</p>
+    </li>`).join('');
+}
+
+function shareSection(saveState) {
+  const url = SH.urlFor(state.hash);
+  let qrSvg = '';
+  try { qrSvg = QR.toSVG(QR.encode(url)); } catch { qrSvg = '<p class="meta">URLが長すぎるためQRコードを作れませんでした。</p>'; }
+  const local = location.protocol === 'file:';
+  let note = '';
+  if (saveState?.ok) note = `<p class="saved-note">「${esc(state.profile.name)}」さんの記録として、この端末に保存しました。</p>`;
+  else if (saveState?.reason === 'full') note = `<p class="saved-note warn">この端末の記録が${SH.MAX_PEOPLE}人に達したため保存できませんでした。「鑑定の記録」から整理してください。</p>`;
+  const canSave = !(saveState?.ok);
+  return `
+    <section class="r-card reveal share-card">
+      <div class="r-label"><b>10</b><h3>結果を保存する</h3></div>
+      <div class="share">
+        <div class="share-qr">${qrSvg}</div>
+        <div class="share-body">
+          <p class="r-text">このQRコードを読みとるか、下のURLを開くと、いつでもこの鑑定をもう一度ひらけます。</p>
+          <div class="share-url"><input id="shareUrl" type="text" readonly value="${esc(url)}" aria-label="鑑定結果のURL"><button class="btn btn-ghost btn-sm" id="copyUrl">コピー</button></div>
+          ${navigator.share ? '<button class="btn btn-ghost btn-sm" id="nativeShare">共有する</button>' : ''}
+          ${canSave ? `
+          <form class="share-url" id="recordForm" style="margin-top:14px">
+            <input id="recordName" type="text" maxlength="12" placeholder="記録する名前" value="${esc(state.profile.name)}" aria-label="記録する名前">
+            <button class="btn btn-ghost btn-sm" type="submit">この端末に記録</button>
+          </form>` : ''}
+          <div id="recordNote">${note}</div>
+          <p class="meta">${local ? '※ パソコン内のファイルとして開いているため、このURLは他の端末では開けません。' : '※ 写真は保存も送信もしません。URLと記録に残るのは、線の形と答えだけです。'}${state.profile.name ? 'お名前' : ''}${state.profile.birthday ? (state.profile.name ? 'と生年月日' : '生年月日') : ''}${state.profile.name || state.profile.birthday ? 'もURLに含まれます。' : ''}</p>
+        </div>
+      </div>
+    </section>`;
+}
+
+function calendarSection(r) {
+  const bd = r.saved.profile.birthday;
+  const cal = bd ? calendarReading(bd) : null;
+  if (!cal) return '';
+  const pl = cal.pillars;
+  return `
+    <section class="r-card reveal">
+      <div class="r-label"><b>07</b><h3>生まれた日の暦</h3></div>
+      <div class="kv-cal">
+        ${pl.year ? `<div><small>年柱</small><b>${pl.year}</b></div>` : ''}
+        ${pl.month ? `<div><small>月柱</small><b>${pl.month}</b></div>` : ''}
+        <div><small>日柱</small><b>${pl.day}</b></div>
+        ${cal.sun_sign ? `<div><small>星座</small><b>${cal.sun_sign}</b></div>` : ''}
+      </div>
+      <p class="r-text">日柱の五行は「${cal.day_element}」。テーマは<em>${esc(cal.eastern_theme)}</em>。${cal.sun_sign ? `${cal.sun_sign}（${cal.sun_element}のエレメント）のテーマは<em>${esc(cal.western_theme)}</em>。` : ''}</p>
+      <p class="r-advice">手相が「いまの手のかたち」を映すのに対し、暦は「生まれた日のめぐり」を映します。重なるところを、あなたらしさのヒントにしてください。</p>
+      ${cal.boundary_uncertain ? '<p class="meta">※ 節気や星座の境目に近い日のため、一部を表示していません。</p>' : ''}
+    </section>`;
+}
+
+function renderResult(r, saveState) {
+  const name = r.saved.profile.name ? `${esc(r.saved.profile.name)} さん` : 'あなた';
+  const palms = r.palms;
+  const k = state.knowledge;
+  const heroPalm = palms.acquired || palms.innate;
+  const theme = r.theme;
+  const detectedCount = (p) => p ? LINE_KEYS.filter((key) => p.features[key]?.status === 'DETECTED').length : 0;
+  state.resultHand = palms.acquired ? 'acquired' : 'innate';
+  const lc = r.lucky.color;
+
+  $('#result').innerHTML = `
+    ${state.restored ? `<p class="restored-note">${state.own ? 'これまでの鑑定を表示しています' : '保存された鑑定を表示しています'}</p>` : ''}
+    <section class="r-hero">
+      <p class="r-eyebrow">${name}の手相タイプ</p>
+      <canvas id="heroPalm" class="palm-hero" aria-label="読みとった手のひらの線"></canvas>
+      <h2 class="r-name">${r.archetype.name}</h2>
+      <p class="r-en">${r.archetype.en}</p>
+      <p class="r-catch">${r.archetype.catch}</p>
+    </section>
+
+    <section class="r-card reveal">
+      <div class="r-label"><b>01</b><h3>手のひらの線</h3></div>
+      ${palms.acquired ? `<div class="seg-row hand-tabs" id="handTabs">
+        <button data-h="innate" aria-pressed="false">生まれ持った手（${HAND_JA[palms.innate.hand]}）</button>
+        <button data-h="acquired" aria-pressed="true">利き手（${HAND_JA[palms.acquired.hand]}）</button>
+      </div>` : `<p class="meta" style="text-align:center">${HAND_JA[palms.innate.hand]}（生まれ持った手）だけで鑑定しています</p>`}
+      <div class="lines-grid">
+        <div>
+          <canvas id="lineCanvas" class="palm-canvas"></canvas>
+          ${state.hands.innate?.photo ? `<div class="seg-row view-toggle" id="resToggle"><button data-view="diagram" aria-pressed="true">図</button><button data-view="photo" aria-pressed="false">写真に重ねる</button></div>` : ''}
+        </div>
+        <ul class="line-list" id="lineList"></ul>
+      </div>
+    </section>
+
+    <section class="r-card reveal">
+      <div class="r-label"><b>02</b><h3>あなたの本質</h3></div>
+      ${r.special ? `<p class="special">${esc(r.special)}</p>` : ''}
+      <div class="two-col">
+        <div>
+          <p class="r-text">${r.archetype.text}</p>
+          <ul class="strengths">${r.archetype.strengths.map((s) => `<li>${s}</li>`).join('')}</ul>
+        </div>
+        ${radarSVG(r.traits)}
+      </div>
+      ${r.overall?.interpretation ? `<p class="r-text" style="margin-top:12px">${esc(r.overall.interpretation)}</p>` : ''}
+      <p class="r-advice"><b>ひそかな一面：</b>${r.archetype.shadow}</p>
+    </section>
+
+    <section class="r-card reveal">
+      <div class="r-label"><b>03</b><h3>これからの流れ</h3></div>
+      <p class="future-title">${r.future.title}</p>
+      <p class="meta">${palms.acquired ? `両手の線のちがいから読みとった「変化の勢い」… ${r.future.momentum}%` : '片手での鑑定のため、問いへの答えから流れを読みました'}</p>
+      <p class="r-text" style="margin-top:8px">${r.future.text}</p>
+      <ul class="timeline">${r.future.timeline.map((t) => `<li><span class="when">${t.label} ・ ${t.when}頃</span><p>${t.text}</p></li>`).join('')}</ul>
+      <div class="fortunes">${r.fortunes.map((f) => `<div class="fortune"><small>${f.label}</small><span class="stars">${stars(f.v)}</span></div>`).join('')}</div>
+    </section>
+
+    <section class="r-card reveal">
+      <div class="r-label"><b>04</b><h3>恋のかたち</h3></div>
+      <p class="partner-name" style="text-align:center">${r.love.name}</p>
+      <p class="r-text" style="margin-top:12px">${r.love.text}</p>
+      <ul class="conds">${r.love.conds.map((c) => `<li>${c}</li>`).join('')}</ul>
+      <dl class="kv"><dt>出会いの場所</dt><dd>${r.love.meet}</dd></dl>
+    </section>
+
+    <section class="r-card reveal">
+      <div class="r-label"><b>05</b><h3>テーマ別の読み方</h3></div>
+      <div class="topic-list">${r.topics.map((t, i) => `
+        <details class="topic" ${i === 0 ? 'open' : ''}>
+          <summary>${esc(t.title)}${t.id === theme.topic ? '<span class="focus">気になるテーマ</span>' : ''}${t.status !== 'INTERPRETED' ? '<small>手がかり不足</small>' : ''}</summary>
+          <div class="body">
+            ${t.status === 'INTERPRETED' ? `
+              <p class="label">手がかり</p><p>${esc(t.evidence.label)}</p>
+              <p class="label">読み方</p><p>${esc(t.interpretation)}</p>
+              ${t.outlook ? `<p class="label">これから</p><p>${esc(t.outlook)}</p>` : ''}
+              ${t.recommendation ? `<p class="label">おすすめ</p><p>${esc(t.recommendation)}</p>` : ''}`
+            : `<p>このテーマを読む手がかりになる線を、写真からは確かめられませんでした。${t.limitation ? esc(t.limitation) : ''}</p>`}
+          </div>
+        </details>`).join('')}</div>
+    </section>
+
+    <section class="r-card reveal">
+      <div class="r-label"><b>06</b><h3>両手のちがい</h3></div>
+      ${r.comparison ? `
+        <p class="r-text">${esc(k.hands?.difference || '')}</p>
+        <div class="compare-legend"><span style="--c:var(--lav)">生まれ持った手（${HAND_JA[palms.innate.hand]}）</span><span style="--c:var(--rose)">利き手（${HAND_JA[palms.acquired.hand]}）</span></div>
+        <div class="compare">${r.comparison.map((c) => `
+          <div class="compare-row"><span>${c.name}</span><span class="pair">
+            <span class="bar innate"><i data-w="${c.innate ?? 0}"></i></span>
+            <span class="bar acquired"><i data-w="${c.acquired ?? 0}"></i></span>
+          </span></div>`).join('')}</div>
+        <p class="meta" style="margin-top:10px">線の長さを比べています。両手の変化の大きさ … ${r.change}%</p>`
+      : `<p class="r-text">今回は${HAND_JA[palms.innate.hand]}だけで鑑定しました。利き手（${HAND_JA[handOf('acquired', r.saved.profile.dominant)]}）も撮ると、生まれ持った資質と、いまの自分とのちがいから「これからの流れ」をより確かに読めます。</p>`}
+    </section>
+
+    ${calendarSection(r)}
+
+    <section class="r-card reveal">
+      <div class="r-label"><b>08</b><h3>ラッキー</h3></div>
+      <div class="lucky-grid">
+        <div class="lucky-color" style="background:${lc.hex};color:#3B302C">
+          <small>LUCKY COLOR</small><strong>${lc.name}</strong><span>${lc.hex} ・ ${lc.meaning}</span>
+        </div>
+        <div style="display:grid;gap:12px">
+          <div class="lucky-item"><small>LUCKY ITEM</small><strong>${r.lucky.item.name}</strong><p>${r.lucky.item.how}</p></div>
+          <div class="lucky-item"><small>LUCKY ACTION</small><strong>${r.lucky.action}</strong></div>
+        </div>
+      </div>
+      <div class="minis" style="margin-top:12px">
+        <div class="lucky-item"><small>DAY</small><strong>${r.lucky.day}</strong></div>
+        <div class="lucky-item"><small>NUMBER</small><strong>${r.lucky.number}</strong></div>
+        <div class="lucky-item"><small>THEME</small><strong>${theme.label}</strong></div>
+      </div>
+    </section>
+
+    <section class="r-card reveal">
+      <div class="r-label"><b>09</b><h3>鑑定のしくみ</h3></div>
+      <div class="metrics">
+        <div class="metric"><small>読みとれた線</small><b>${detectedCount(palms.innate)}${palms.acquired ? `<span style="font-size:.5em"> / ${detectedCount(palms.acquired)}</span>` : ''}</b><p>6本のうち（${palms.acquired ? '生まれ持った手 / 利き手' : '片手'}）</p></div>
+        <div class="metric"><small>ぬくもり</small><b>${Math.round((r.axes.core.p + 1) * 50)}</b><p>感情線から</p></div>
+        <div class="metric"><small>躍動</small><b>${Math.round((r.axes.core.a + 1) * 50)}</b><p>生命線・運命線から</p></div>
+        <div class="metric"><small>思考の芯</small><b>${Math.round((r.axes.core.d + 1) * 50)}</b><p>頭脳線から</p></div>
+      </div>
+      ${r.path.length ? `<div class="qpath"><small>あなたに届いた問い</small>
+        <ol>${r.path.map((p) => `<li><span class="qp-why">「${esc(p.top[0])}」と「${esc(p.top[1])}」を見分けるために</span><b>${esc(p.question)}</b><span class="qp-ans">→ ${esc(p.answer)}</span></li>`).join('')}</ol></div>` : ''}
+      <details class="algo">
+        <summary>線の読みとり方（ランドマーク基準の稜線追跡）</summary>
+        <ol>
+          <li>手の21点の骨格（MediaPipe Hand Landmarker）から、指の付け根と手首を基準にした「掌の座標」を作り、手の大きさや傾きをそろえます。</li>
+          <li>肌の色の範囲だけを取り出し、明るさのむらをならしたうえで、3つの太さのしわを強調するフィルター（ヘッセ行列の固有値による稜線検出）で線らしさの地図を作ります。連写した写真は鮮明さで重みをつけて重ねます。</li>
+          <li>線ごとに解剖学的な通り道（感情線は小指側から人差し指側へ、生命線は親指の付け根を囲む弧…）を決め、その中で最もつながりのよい道すじを動的計画法で探します。</li>
+          <li>見つけた道すじに、その線がとりうる「なめらかな曲線または直線」を当てはめ、線の強さが続く範囲だけを始点・終点として確定します。確からしさが低い線は「見つからず」とします。</li>
+          <li>問いは、線から推定した候補のうち「まだ見分けられていない2つ」を最もよく分ける問い（期待情報利得が最大の問い）を選びます。</li>
+          <li>線の長さ・濃さ・向き・終わる位置を、日本と英語圏の手相解説で共通する読み方に照らして文章にします。</li>
+        </ol>
+      </details>
+      <details class="algo">
+        <summary>参考にした手相の解説</summary>
+        <ul class="sources">${(k.sources || []).filter((s) => !/天文台|navy|暦/.test(s.title)).map((s) => `<li><a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a></li>`).join('')}</ul>
+      </details>
+    </section>
+
+    ${shareSection(saveState)}
+
+    <div class="r-actions">
+      <button class="btn btn-primary" id="saveBtn">手相カードを保存</button>
+      <button class="btn btn-ghost" id="againBtn">${state.restored && !state.own ? '自分も鑑定する' : 'もう一度鑑定する'}</button>
+      <button class="btn btn-ghost" id="recordsBtn">鑑定の記録</button>
+    </div>
+    <p class="disclaimer">※ 伝統的な手相の読み方にもとづくエンターテインメントです。写真の写り方によって線の見え方は変わります。医学的・心理学的な診断ではありません。</p>
+  `;
+  show('result');
+  $('#progress').classList.remove('show');
+  state.stopHero?.();
+  requestAnimationFrame(() => { state.stopHero = animatePalm($('#heroPalm'), heroPalm.paths, heroPalm.branches, { hand: heroPalm.hand, scale: 1 }); });
+  state.resultView = 'diagram';
+  drawResultHand();
+
+  $('#handTabs')?.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
+    state.resultHand = b.dataset.h;
+    $('#handTabs').querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+    Sound.play(b.dataset.h === 'innate' ? 1 : 4, 0.5);
+    drawResultHand();
+  }));
+  $('#resToggle')?.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
+    state.resultView = b.dataset.view;
+    $('#resToggle').querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+    drawResultHand();
+  }));
+
+  const io = new IntersectionObserver((entries) => entries.forEach((en) => {
+    if (!en.isIntersecting) return;
+    en.target.classList.add('in');
+    en.target.querySelectorAll('.bar i').forEach((i) => { i.style.width = i.dataset.w + '%'; });
+    io.unobserve(en.target);
+  }), { threshold: 0.12 });
+  document.querySelectorAll('#result .reveal').forEach((el) => io.observe(el));
+
+  $('#saveBtn').addEventListener('click', async () => {
+    let qr = null;
+    try { qr = QR.encode(SH.urlFor(state.hash)); } catch { qr = null; }
+    const url = await renderCard(r, { paths: heroPalm.paths, branches: heroPalm.branches, hand: heroPalm.hand }, r.saved.profile.name, qr);
+    $('#saveImg').src = url;
+    $('#saveLink').href = url;
+    $('#saveModal').hidden = false;
+  });
+  $('#againBtn').addEventListener('click', restart);
+  $('#recordsBtn').addEventListener('click', renderRecords);
+  $('#copyUrl').addEventListener('click', async (e) => {
+    const input = $('#shareUrl');
+    try { await navigator.clipboard.writeText(input.value); } catch { input.select(); document.execCommand('copy'); }
+    e.currentTarget.textContent = 'コピーしました';
+  });
+  $('#nativeShare')?.addEventListener('click', () => {
+    navigator.share({ title: 'てのひら日和 ― 手相鑑定', text: `わたしの手相タイプは「${r.archetype.name}」でした`, url: $('#shareUrl').value }).catch(() => {});
+  });
+  $('#recordForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const nm = $('#recordName').value.trim();
+    const note = $('#recordNote');
+    if (!nm) { note.innerHTML = '<p class="saved-note warn">記録する名前を入れてください。</p>'; return; }
+    const res = await SH.saveReading({ name: nm, hash: state.hash, summary: summaryOf(r) }).catch((err) => ({ ok: false, reason: err.message }));
+    if (res.ok) {
+      state.own = true;
+      note.innerHTML = `<p class="saved-note">「${esc(nm)}」さんの記録として、この端末に保存しました。</p>`;
+      $('#recordForm').remove();
+      Sound.play(5, 0.6);
+    } else {
+      note.innerHTML = `<p class="saved-note warn">${res.reason === 'full' ? `記録が${SH.MAX_PEOPLE}人に達しています。「鑑定の記録」から整理してください。` : esc(res.reason || '保存できませんでした')}</p>`;
+    }
+  });
+}
+
+function drawResultHand() {
+  const r = state.result;
+  const which = state.resultHand;
+  const p = r.palms[which];
+  const photo = state.resultView === 'photo' ? state.hands[which]?.photo : null;
+  drawPalm($('#lineCanvas'), p.paths, p.branches, { hand: p.hand, photo, scale: 1 });
+  $('#lineList').innerHTML = lineList(r.lines[which] || r.lines.innate);
+  requestAnimationFrame(() => $('#lineList').querySelectorAll('.bar i').forEach((i) => { i.style.width = i.dataset.w + '%'; }));
+  const t = $('#resToggle');
+  if (t) t.hidden = !state.hands[which]?.photo;
+}
+
+function restart() {
+  state.stopHero?.(); state.stopHero = null;
+  if (state.restored && !state.own) state.profile = { name: '', dominant: null, theme: null, birthday: '' };
+  Object.assign(state, { step: -1, hands: { innate: null, acquired: null }, skipped: false, answers: {}, qviews: {}, pending: null, result: null, restored: false, hash: '' });
+  history.replaceState(null, '', location.pathname + location.search);
+  updateRecordsLink();
+  show('intro');
+}
+
+// ---------- 鑑定の記録（この端末・最大20人） ----------
+function fmtDate(t) {
+  const x = new Date(t);
+  return `${x.getFullYear()}年${x.getMonth() + 1}月${x.getDate()}日`;
+}
+
+async function updateRecordsLink() {
+  const people = await SH.listPeople();
+  const a = $('#recordsLink');
+  a.hidden = people.length === 0;
+  a.textContent = `鑑定の記録（${people.length}人）`;
+}
+
+async function renderRecords() {
+  const people = await SH.listPeople();
+  const ul = $('#recordsList');
+  $('#recordsLead').innerHTML = people.length
+    ? `ひらきたい鑑定を選んでください。<br>記録はこの端末の中だけに、最大${SH.MAX_PEOPLE}人まで保存されます（いま ${people.length}人）。`
+    : `まだ記録はありません。<br>鑑定結果の「この端末に記録」から、最大${SH.MAX_PEOPLE}人まで保存できます。`;
+  ul.innerHTML = people.map((p) => {
+    const [latest, ...older] = p.readings;
+    return `<li class="h-item">
+      <button class="h-open" data-h="${esc(latest.h)}">
+        <span class="h-swatch" style="background:${esc(latest.color || '#F3C9CF')}"></span>
+        <span class="h-text">
+          <small>${fmtDate(latest.t)}${p.readings.length > 1 ? ` ・ ${p.readings.length}回の鑑定` : ''}</small>
+          <b>${esc(p.name || '名前なし')} さん</b>
+          <span>${esc(latest.type || '')}${latest.future ? ` ・ ${esc(latest.future)}` : ''}</span>
+        </span>
+      </button>
+      <button class="h-del" data-id="${esc(p.id)}" data-name="${esc(p.name)}" aria-label="${esc(p.name)}さんの記録を削除">削除</button>
+      ${older.length ? `<div class="chips" style="grid-column:1/-1;padding:0 12px 10px">${older.map((o) => `<button class="chip h-open" data-h="${esc(o.h)}">${fmtDate(o.t)}</button>`).join('')}</div>` : ''}
+    </li>`;
+  }).join('');
+  ul.querySelectorAll('.h-open').forEach((b) => b.addEventListener('click', () => restoreFromHash(b.dataset.h)));
+  ul.querySelectorAll('.h-del').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm(`${b.dataset.name || '名前なし'}さんの記録をすべて削除しますか？（元に戻せません）`)) return;
+    await SH.removePerson(b.dataset.id);
+    renderRecords();
+  }));
+  $('#exportBtn').disabled = people.length === 0;
+  show('records');
+}
+
+async function exportRecords() {
+  const text = await SH.exportPeople();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  a.download = `tenohira-records-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+// ---------- 起動 ----------
+function init() {
+  Ambient.init($('#ambient'));
+  const begin = () => { Sound.ensure(); if (Sound.enabled) Music.start(); };
+
+  $('#startBtn').addEventListener('click', () => {
+    begin();
+    Sound.play(0, 0.6);
+    ensureModel().catch(() => {});
+    renderProfile(0);
+  });
+  $('#pBack').addEventListener('click', () => (state.pstep > 0 ? renderProfile(state.pstep - 1) : show('intro')));
+  $('#recordsLink').addEventListener('click', (e) => { e.preventDefault(); begin(); renderRecords(); });
+  $('#recordsBack').addEventListener('click', () => { updateRecordsLink(); show(state.result ? 'result' : 'intro'); });
+  $('#exportBtn').addEventListener('click', exportRecords);
+  $('#importFile').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const added = await SH.importPeople(await file.text());
+      alert(`${added}人の記録を読みこみました。`);
+    } catch (err) { alert(err.message || '読みこめませんでした'); }
+    renderRecords();
+  });
+
+  // 撮影
+  $('#camBtn').addEventListener('click', () => openCamera());
+  $('#shutterBtn').addEventListener('click', () => state.capture?.shoot());
+  $('#flipBtn').addEventListener('click', () => openCamera(state.capture?.facing === 'user' ? 'environment' : 'user'));
+  $('#pickFile').addEventListener('change', (e) => { useFile(e.target.files[0]); e.target.value = ''; });
+  $('#nativeCam').addEventListener('change', (e) => { useFile(e.target.files[0]); e.target.value = ''; });
+  $('#skipHand').addEventListener('click', () => {
+    state.capture?.stop();
+    state.hands.acquired = null;
+    state.skipped = true;
+    next();
+  });
+  // 確認
+  $('#revToggle').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { state.view = b.dataset.view; drawReview(); }));
+  $('#retakeBtn').addEventListener('click', () => renderCapture(state.pending?.which || STEPS[state.step].which));
+  $('#acceptBtn').addEventListener('click', acceptHand);
+
+  $('#logoBtn').addEventListener('click', () => {
+    if ($('#screen-intro').hasAttribute('data-active')) return;
+    if (state.result || confirm('はじめに戻りますか？（撮った写真と答えはリセットされます）')) restart();
+  });
+  // 音のON/OFF（BGMと効果音）。設定はこの端末に記憶する
+  try { if (localStorage.getItem('tenohira:sound') === 'off') Sound.enabled = false; } catch { /* noop */ }
+  $('#soundBtn').setAttribute('aria-pressed', String(Sound.enabled));
+  $('#soundBtn').addEventListener('click', (e) => {
+    Sound.enabled = !Sound.enabled;
+    e.currentTarget.setAttribute('aria-pressed', String(Sound.enabled));
+    try { localStorage.setItem('tenohira:sound', Sound.enabled ? 'on' : 'off'); } catch { /* noop */ }
+    if (Sound.enabled) { Sound.ensure(); Music.start(); } else Music.stop();
+  });
+  // QRコードから直接結果を開いた場合など：最初の操作でBGMを始める（自動再生の制限のため）
+  const firstTouch = (e) => {
+    if (e.target.closest?.('#soundBtn, #startBtn')) return;
+    if ($('#screen-intro').hasAttribute('data-active')) return;
+    if (!Music.playing && Sound.enabled) begin();
+    window.removeEventListener('pointerdown', firstTouch);
+  };
+  window.addEventListener('pointerdown', firstTouch);
+  $('#closeModal').addEventListener('click', () => { $('#saveModal').hidden = true; });
+  $('#saveModal').addEventListener('click', (e) => { if (e.target.id === 'saveModal') $('#saveModal').hidden = true; });
+
+  updateRecordsLink();
+  if (location.hash.startsWith('#r=')) restoreFromHash(location.hash);
+  window.addEventListener('hashchange', () => { if (location.hash.startsWith('#r=') && location.hash.slice(1) !== state.hash) restoreFromHash(location.hash); });
+}
+
+init();

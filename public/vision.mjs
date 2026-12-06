@@ -1,104 +1,115 @@
-import { SIZE, palmGeometry } from "./trace.mjs";
-
-export const luminance = (r, g, b) => 0.213 * r + 0.715 * g + 0.072 * b;
-
-export function balancePalmContrast(gray, sortedSamples) {
-  const low = sortedSamples[Math.floor(sortedSamples.length * 0.10)];
-  const high = sortedSamples[Math.floor(sortedSamples.length * 0.90)];
-  const span = high - low;
-  if (span < 10 || span >= 44) return gray;
-  const midpoint = (low + high) / 2;
-  const gain = Math.min(1.45, 44 / span);
-  return gray.map(value => Math.max(0, Math.min(255, midpoint + (value - midpoint) * gain)));
-}
+// てのひら日和 ― 手の検出（MediaPipe）と、掌画像の切り出し・撮影品質の判定
+import { palmFrame, warpPalm, luminanceOf, skinMask, ridgeMap, sharpnessOf, exposureOf } from './palmlines.mjs';
 
 let pendingModel;
+/** MediaPipe Hand Landmarker を読み込む（public/model に置いたファイルを使う） */
 export function loadModel() {
   pendingModel ??= (async () => {
-    const { FilesetResolver, HandLandmarker } = await import("./model/vision_bundle.mjs");
-    const files = await FilesetResolver.forVisionTasks("./model/wasm");
+    const { FilesetResolver, HandLandmarker } = await import('./model/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks('./model/wasm');
     return HandLandmarker.createFromOptions(files, {
-      baseOptions: { modelAssetPath: "./model/hand_landmarker.task", delegate: "CPU" },
-      runningMode: "IMAGE", numHands: 2,
+      baseOptions: { modelAssetPath: './model/hand_landmarker.task', delegate: 'CPU' },
+      runningMode: 'IMAGE', numHands: 2,
+      minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5,
     });
-  })().catch(error => {
+  })().catch((error) => {
     pendingModel = null;
     console.error(error);
-    throw new Error("手の検出モデルを読み込めません。セットアップ後にもう一度お試しください。");
+    throw new Error('手の検出モデルを読み込めませんでした。通信状況を確かめて、もう一度お試しください。');
   });
   return pendingModel;
 }
 
-export function snapshot(source, width, height) {
-  const ratio = Math.min(1, 1600 / Math.max(width, height));
-  const canvas = document.createElement("canvas");
+/** 動画・画像をキャンバスに写す（長辺 max 画素まで） */
+export function snapshot(source, width, height, max = 1600) {
+  const ratio = Math.min(1, max / Math.max(width, height));
+  const canvas = document.createElement('canvas');
   canvas.width = Math.round(width * ratio);
   canvas.height = Math.round(height * ratio);
-  canvas.getContext("2d").drawImage(source, 0, 0, canvas.width, canvas.height);
+  canvas.getContext('2d', { willReadFrequently: true }).drawImage(source, 0, 0, canvas.width, canvas.height);
   return canvas;
 }
 
-export function inspect(canvas, model, expectedHand, detailOf) {
+const THRESHOLDS = {
+  sharp: 9,          // ラプラシアン分散（正規化した掌画像）
+  brightLow: 85, brightHigh: 225, clipped: 0.06,
+  palmFill: 0.3,     // 掌の高さ ÷ 画像の短辺
+  residual: 0.075,   // ランドマークのあてはめ誤差（掌が傾いている・指が閉じている）
+};
+
+/**
+ * 1枚の画像を調べる。
+ * 返り値: { ok, checks:{hand,size,angle,light,focus}, message, frame, landmarks, canvas, palm? }
+ * full=true のときは掌画像と稜線マップまで計算する
+ */
+export function inspect(canvas, model, expectedHand, { full = false } = {}) {
   const result = model.detect(canvas);
-  if (result.landmarks.length !== 1) {
-    throw new Error(result.landmarks.length ? "片手だけを枠内に入れてください。" :
-      "手を認識できませんでした。指先から手首まで入れてください。");
-  }
+  const checks = { hand: false, size: false, angle: false, light: false, focus: false };
+  const out = { ok: false, checks, canvas };
+  if (result.landmarks.length === 0) return { ...out, message: '手のひらを画面の中央に向けてください' };
+  if (result.landmarks.length > 1) return { ...out, message: '片手だけを写してください' };
   const landmarks = result.landmarks[0];
-  const geometry = palmGeometry(landmarks, canvas.width, canvas.height);
-  if (expectedHand && geometry.facingHand !== expectedHand) {
-    throw new Error(`撮影欄は${expectedHand === "RIGHT" ? "右手" : "左手"}です。手を替え、手のひらをカメラに向けてください。`);
+  out.landmarks = landmarks;
+  const W = canvas.width, H = canvas.height;
+  const frame = palmFrame(landmarks, W, H);
+  if (!frame) return { ...out, message: '手のひらを画面の中央に向けてください' };
+  out.frame = frame;
+  // 写っている手：掌をカメラに向けた左手は、正面から見ると親指が画像の左（人差し指→小指が右向き）
+  const facing = frame.mirrored ? 'RIGHT' : 'LEFT';
+  out.facing = facing;
+  checks.hand = !expectedHand || facing === expectedHand;
+  // 大きさ・はみ出し
+  const fill = frame.palmHeight / Math.min(W, H);
+  const keyPts = [0, 1, 2, 5, 9, 13, 17].map((i) => landmarks[i]);
+  const insideFrame = keyPts.every((p) => p.x > 0.02 && p.x < 0.98 && p.y > 0.02 && p.y < 0.98);
+  const edgeTooClose = [[1.02, 0.4], [-0.06, 0.45], [0.5, 1.02]].some(([u, v]) => {
+    const [x, y] = frame.map(u, v);
+    return x < 0 || y < 0 || x > W || y > H;
+  });
+  checks.size = fill >= THRESHOLDS.palmFill && insideFrame && !edgeTooClose;
+  // 角度：手首が下、中指が上（±35°）、掌がカメラに正対
+  const tilt = Math.atan2(landmarks[9].x * W - landmarks[0].x * W, landmarks[0].y * H - landmarks[9].y * H) * 180 / Math.PI;
+  const ratio = frame.palmWidth / frame.palmHeight;
+  checks.angle = Math.abs(tilt) <= 35 && frame.residual <= THRESHOLDS.residual && ratio > 0.62;
+  out.tilt = tilt; out.fill = fill;
+
+  // 明るさ・ピントは掌の部分だけで測る
+  const image = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H);
+  const palm = warpPalm(image, frame);
+  const lum = luminanceOf(palm);
+  const mask = skinMask(palm);
+  const exp = exposureOf(lum, mask);
+  const sharp = sharpnessOf(lum, mask);
+  checks.light = exp.area > 0.18 && exp.mean >= THRESHOLDS.brightLow && exp.mean <= THRESHOLDS.brightHigh && exp.clipped <= THRESHOLDS.clipped;
+  // 掌が小さく写っていると拡大でぼやけるので、ピントの判定にも大きさが効く
+  checks.focus = sharp >= THRESHOLDS.sharp;
+  out.quality = { brightness: Math.round(exp.mean), clipped: exp.clipped, sharpness: sharp, skin: exp.area, fill, residual: frame.residual };
+  out.message = !checks.hand ? `${expectedHand === 'RIGHT' ? '右手' : '左手'}の手のひらをカメラに向けてください`
+    : !checks.size ? (fill < THRESHOLDS.palmFill ? 'もう少し手を近づけてください' : '手首と指の付け根まで画面に入れてください')
+    : !checks.angle ? (Math.abs(tilt) > 35 ? '指先を上に向けてください' : '手のひらをまっすぐカメラに向け、指を軽く開いてください')
+    : !checks.light ? (exp.area <= 0.18 ? '手のひらが見えるよう、明るい場所で撮影してください' : exp.mean < THRESHOLDS.brightLow ? 'もう少し明るい場所へ' : '光が強すぎます。窓から少し離れてください')
+    : !checks.focus ? 'ピントを合わせています。手を止めてください'
+    : 'そのまま動かさないでください';
+  out.ok = Object.values(checks).every(Boolean);
+  if (full) {
+    out.palm = { lum, mask, rgb: palm };
+    out.ridge = ridgeMap(lum, mask);
+    out.sharpness = sharp;
   }
-  if (geometry.palmWidth < 105 || geometry.palmHeight < 105) {
-    throw new Error("手が小さく写っています。ピントが合う範囲で近づけてください。");
+  return out;
+}
+
+/** 掌画像（正規化座標）を表示用のキャンバスにする */
+export function palmCanvas(palm, size = 240) {
+  const { r, g, b, inside } = palm.rgb;
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(size, size);
+  for (let i = 0; i < size * size; i++) {
+    const o = i * 4;
+    img.data[o] = r[i]; img.data[o + 1] = g[i]; img.data[o + 2] = b[i]; img.data[o + 3] = inside[i] ? 255 : 0;
   }
-  const anchors = detailOf ? [0, 5, 9, 13, 17] : [0, 4, 8, 12, 16, 20];
-  if (anchors.some(index => {
-    const {x, y} = landmarks[index];
-    return x < 0.012 || x > 0.988 || y < 0.012 || y > 0.988;
-  })) throw new Error(detailOf ? "指の付け根から手首まで、掌全体を画面に収めてください。" :
-    "すべての指先と手首が写るように撮影してください。");
-  if (detailOf) {
-    const corners = [[0.03, 0.05], [0.97, 0.05], [0.03, 0.94], [0.97, 0.94]];
-    if (corners.some(([x, y]) => {
-      const [px, py] = geometry.map(x, y);
-      return px < 2 || px > canvas.width - 3 || py < 2 || py > canvas.height - 3;
-    })) throw new Error("掌の両端と手首が入るよう、少し手を離してください。");
-    const areaRatio = (size, image) => size.palmWidth * size.palmHeight / (image.width * image.height);
-    if (areaRatio(geometry, canvas) < areaRatio(detailOf.geometry, detailOf.canvas) * 1.20) {
-      throw new Error("先ほどより掌が大きく写るよう、ピントが合う範囲で近づけてください。");
-    }
-  }
-  const image = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
-  const sample = (x, y) => {
-    const index = (y * canvas.width + x) * 4;
-    return luminance(image.data[index], image.data[index + 1], image.data[index + 2]);
-  };
-  const gray = new Float32Array(SIZE * SIZE);
-  for (let row = 0; row < SIZE; row++) {
-    for (let col = 0; col < SIZE; col++) {
-      const [x, y] = geometry.map(col / (SIZE - 1), row / (SIZE - 1));
-      const ix = Math.max(0, Math.min(canvas.width - 2, Math.floor(x)));
-      const iy = Math.max(0, Math.min(canvas.height - 2, Math.floor(y)));
-      const fx = Math.max(0, Math.min(1, x - ix));
-      const fy = Math.max(0, Math.min(1, y - iy));
-      gray[row * SIZE + col] = (1 - fy) * ((1 - fx) * sample(ix, iy) + fx * sample(ix + 1, iy)) +
-        fy * ((1 - fx) * sample(ix, iy + 1) + fx * sample(ix + 1, iy + 1));
-    }
-  }
-  let total = 0;
-  let clipped = 0;
-  const samples = [];
-  for (let y = 32; y < 95; y++) {
-    for (let x = 34; x < 87; x++) {
-      const value = gray[y * SIZE + x];
-      total += value;
-      clipped += Number(value <= 10 || value >= 246);
-      samples.push(value);
-    }
-  }
-  if (total / samples.length < 28 || clipped / samples.length > 0.24) {
-    throw new Error("掌の線が見えるよう、正面からやわらかい光を当ててください。");
-  }
-  return { canvas, geometry, gray: balancePalmContrast(gray, samples.sort((a, b) => a - b)), landmarks };
+  ctx.putImageData(img, 0, 0);
+  return c;
 }
