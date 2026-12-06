@@ -934,44 +934,103 @@ function extendStartToEdge(map, t, { vertical, prefer = null, vMin = 0.08, vMax 
     if (e != null) cands.push({ p: [e + 0.025, v], prefer: false });
   }
   if (prefer && prefer[0] < T[0]) cands.push({ p: prefer, prefer: true });
-  const strengthNear = (u, v) => {
-    const cx = toPxU(u), cy = toPxV(v);
-    let m = -1;
-    for (let oy = -2; oy <= 2; oy++) for (let ox = -2; ox <= 2; ox++) {
-      const x = Math.round(cx + ox), y = Math.round(cy + oy);
-      if (x < 0 || y < 0 || x >= S || y >= S) continue;
-      const i = y * S + x;
-      if (!map.mask[i]) continue;
-      m = Math.max(m, map.strength[i]);
-    }
-    return m;
-  };
+  const best = bestJoin(map, T, [dx, dy], cands, { maxTurn, ok: belowHeart });
+  if (!best) return t;
+  return evalNorm([...best.pts.reverse(), ...path]);
+}
+
+/** 掌の中で、(u, v) のまわり ±2 画素の稜線の強さの最大（掌の外なら -1） */
+function strengthNear(map, u, v) {
+  const cx = toPxU(u), cy = toPxV(v);
+  let m = -1;
+  for (let oy = -2; oy <= 2; oy++) for (let ox = -2; ox <= 2; ox++) {
+    const x = Math.round(cx + ox), y = Math.round(cy + oy);
+    if (x < 0 || y < 0 || x >= S || y >= S) continue;
+    const i = y * S + x;
+    if (!map.mask[i]) continue;
+    m = Math.max(m, map.strength[i]);
+  }
+  return m;
+}
+
+/**
+ * 線の端 T（向き dir）から候補点へ、向きをなめらかに引きつぐ曲線（2次ベジェ）を引き、しわが最もよく続くものを選ぶ。
+ * cands: [{ p:[u,v], prefer?:bool }]。opts: { maxTurn（度）, ok（曲線の点が通ってよいか）, minCover, longest（しわが続く中で最も遠い点を選ぶ） }
+ * 返り値: { pts（T の次から候補点まで）, score } または null
+ */
+function bestJoin(map, T, [dx, dy], cands, { maxTurn = 70, ok = () => true, minCover = 0.5, longest = false, onLevel = 0.3 } = {}) {
   let best = null;
   for (const c of cands) {
     const E = c.p, L = Math.hypot(E[0] - T[0], E[1] - T[1]);
     if (L < 0.015 || L > 0.32) continue;
-    // 始点の向きから大きく外れる点は採らない（生命線は始まりで強く曲がるので70度、頭脳線は35度まで）
     const cos = ((E[0] - T[0]) * dx + (E[1] - T[1]) * dy) / L;
     if (cos < Math.cos((maxTurn * Math.PI) / 180)) continue;
     const C1 = [T[0] + dx * L * 0.5, T[1] + dy * L * 0.5];
     const pts = [];
-    let on = 0, sum = 0, n = 0, outside = false;
+    let on = 0, sum = 0, n = 0, tailOn = 0, tailN = 0, outside = false;
     for (let i = 1; i <= 40; i++) {
       const s_ = i / 40, a = (1 - s_) ** 2, b = 2 * (1 - s_) * s_, d = s_ * s_;
       const q = [a * T[0] + b * C1[0] + d * E[0], a * T[1] + b * C1[1] + d * E[1]];
-      if (!belowHeart(q)) { outside = true; break; }
-      const g = strengthNear(q[0], q[1]);
+      if (!ok(q)) { outside = true; break; }
+      const g = strengthNear(map, q[0], q[1]);
       if (g < 0) { if (i < 36) outside = true; continue; }
-      pts.push(q); n++; sum += Math.min(g, 1.2); if (g >= 0.3) on++;
+      pts.push(q); n++; sum += Math.min(g, 1.2); if (g >= onLevel) on++;
+      if (i > 30) { tailN++; if (g >= onLevel) tailOn++; }
     }
     if (outside || n < 30) continue;
-    const cover = on / n, score = cover * (sum / n) + (c.prefer ? 0.12 : 0);
-    if (cover < (c.prefer ? 0.4 : 0.5)) continue;
+    const cover = on / n;
+    if (cover < (c.prefer ? Math.min(0.4, minCover) : minCover)) continue;
+    // 端までしわがあること（遠くの点を選ぶときに、しわの切れた先まで行かない）
+    if (longest && tailOn < 0.7 * tailN) continue;
+    const score = longest ? L + 0.05 * cover : cover * (sum / n) + (c.prefer ? 0.12 : 0);
     if (!best || score > best.score) best = { score, pts };
   }
-  if (!best) return t;
-  return evalNorm([...best.pts.reverse(), ...path]);
+  return best;
 }
+
+/**
+ * 感情線の両端を確かめる。始点（小指側）は掌のふちまで、終点（人差し指・中指のほう）は、
+ * 上へ曲がりながらしわが続くかぎり、最も遠いところまで。path は小指側が先頭。
+ */
+function extendHeartEnds(map, t) {
+  let path = t.path;
+  if (path.length < 12) return t;
+  const dirAt = (pts, k) => {
+    const A = pts[0], B = pts[Math.min(pts.length - 1, k)];
+    const dx = A[0] - B[0], dy = A[1] - B[1], l = Math.hypot(dx, dy) || 1;
+    return [dx / l, dy / l];
+  };
+  // 小指側の掌のふち（右から探す）
+  const edgeUlnar = (v) => {
+    const y = Math.round(toPxV(v));
+    if (y < 0 || y >= S) return null;
+    for (let x = S - 1; x >= 0; x--) if (map.mask[y * S + x]) { const u = fromPx(x, 0)[0]; return u > 0.75 ? u : null; }
+    return null;
+  };
+  // 始点：小指側のふちへ（感情線はほぼ横に始まるので、向きの変化は35度まで）
+  const T = path[0], eT = edgeUlnar(T[1]);
+  if (eT != null && eT - T[0] > 0.035) {
+    const cands = [];
+    for (let v = Math.max(0.02, T[1] - 0.12); v <= T[1] + 0.12; v += 0.01) {
+      const e = edgeUlnar(v);
+      if (e != null) cands.push({ p: [e - 0.025, v] });
+    }
+    const best = bestJoin(map, T, dirAt(path, 10), cands, { maxTurn: 35 });
+    if (best) path = [...best.pts.reverse(), ...path];
+  }
+  // 終点：人差し指・中指のほうへ。上へ曲がることが多いので向きの変化は50度まで、指のつけ根（v<-0.03）には入らない
+  const rev = [...path].reverse();
+  const E0 = rev[0];
+  const cands = [];
+  for (let u = Math.max(-0.02, E0[0] - 0.3); u <= E0[0] - 0.02; u += 0.015) {
+    for (let v = -0.03; v <= E0[1] + 0.06; v += 0.015) cands.push({ p: [u, v] });
+  }
+  const best = bestJoin(map, E0, dirAt(rev, 10), cands, { maxTurn: 50, minCover: 0.75, longest: true, onLevel: 0.55, ok: ([, v]) => v >= -0.035 });
+  if (best) path = [...path, ...best.pts];
+  if (path.length === t.path.length) return t;
+  return evaluatePath(map, path.map(([u, v]) => [toPxU(u), toPxV(v)]), false, t.score);
+}
+
 
 function lifeTail(path) {
   let d = 0;
@@ -1050,6 +1109,13 @@ export function detectLines(map) {
   const heartCeil = heartOk ? maskAbove(raw.heart_line.path, 0.025) : null;
   const block = orMask(maskAlong([...(heartOk ? [raw.heart_line.path] : []), ...(lifeOk ? [lifeTail(raw.life_line.path)] : [])], 3.5), heartCeil);
   raw.head_line = traceLine(map, CORRIDORS.head_line, block);
+  // 感情線の両端（小指側のふち・人差し指と中指のほうの終わり）を確かめる。raw の経路は人差し指側が先頭なので、小指側を先頭にして渡す
+  if (heartOk) {
+    const h = raw.heart_line, ulnarFirst = h.path[0][0] > h.path[h.path.length - 1][0];
+    const flipped = ulnarFirst ? h : { ...h, path: [...h.path].reverse() };
+    const ext = extendHeartEnds(map, flipped);
+    raw.heart_line = ulnarFirst ? ext : { ...ext, path: [...ext.path].reverse() };
+  }
   // 頭脳線・生命線の始点を、掌のふち（親指と人差し指のあいだ）までたどる。
   // 頭脳線を先に決め、生命線は頭脳線の始点を優先する（2本は始点を共にすることが多い）。
   // 生命線の始点は頭脳線の始点より指の側には出さない

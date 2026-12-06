@@ -164,3 +164,19 @@ test('the head line starts at the index-side palm edge even when its start is br
     assert.ok(meanError2(p, head2) < 0.03, 'the joined start follows the crease');
   }
 });
+
+test('the heart line is followed to its end as it curves up between the index and middle fingers', () => {
+  // 小指側から始まり、終わりで急に指のほうへ上がる感情線（以前の版は上がり始めで止まり、終点が 0.15 ずれていた）
+  const heart3 = (t) => [0.95 - 0.65 * t, 0.25 - 0.05 * t - 2.2 * Math.max(0, t - 0.7) ** 2];
+  const end = heart3(1);
+  for (const seed of [1, 2, 5]) {
+    const { paths } = analyze(makeImage({ seed, lines: ['head_line', 'life_line'], extra: { heart3 } }));
+    const p = paths.heart_line;
+    assert.ok(p, `heart line found (seed ${seed})`);
+    const e = p[p.length - 1];
+    const d = Math.hypot(e[0] - end[0], e[1] - end[1]);
+    assert.ok(d < 0.04, `heart line ends ${d.toFixed(3)} away from its real end (seed ${seed})`);
+    assert.ok(Math.hypot(p[0][0] - heart3(0)[0], p[0][1] - heart3(0)[1]) < 0.05, 'and starts on the little-finger side');
+    assert.ok(meanError2(p, heart3) < 0.03, 'the joined end follows the crease');
+  }
+});
