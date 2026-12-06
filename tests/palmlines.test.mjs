@@ -133,3 +133,22 @@ test('plain skin texture produces no secondary lines either', () => {
     for (const key of ['fate_line', 'sun_line', 'mercury_line']) assert.ok(!paths[key], `${key} invented from noise (seed ${seed})`);
   }
 });
+
+test('the life line starts where the head line starts, even when its curved top is broken', () => {
+  // 頭脳線と同じ点から始まり、上のほうで強く曲がる生命線。始まってすぐのところが途切れている（以前の版は途切れの先から始めていた）
+  const head0 = TRUE.head_line(0);
+  const life2 = (t) => [head0[0] + 0.31 * (1 - (1 - t) ** 2.2), head0[1] + 0.6 * t];
+  for (const seed of [1, 2, 5]) {
+    const { paths } = analyze(makeImage({ seed, lines: ['heart_line', 'head_line'], extra: { life2 }, gaps: { life2: [[0.03, 0.2]] } }));
+    const p = paths.life_line;
+    assert.ok(p, `life line found (seed ${seed})`);
+    const d = Math.hypot(p[0][0] - head0[0], p[0][1] - head0[1]);
+    assert.ok(d < 0.05, `life line starts ${d.toFixed(3)} away from its real start (seed ${seed})`);
+    assert.ok(meanError2(p, life2) < 0.03, 'the joined start follows the curve');
+  }
+});
+
+function meanError2(path, f) {
+  const truth = Array.from({ length: 400 }, (_, k) => f(k / 399));
+  return path.reduce((s, [u, v]) => s + Math.min(...truth.map(([a, b]) => Math.hypot(u - a, v - b))), 0) / path.length;
+}

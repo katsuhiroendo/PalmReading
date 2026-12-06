@@ -885,6 +885,97 @@ function feature(name, t, conf) {
 }
 
 /** 生命線のうち、頭脳線と共有しうる始点付近（長さ 0.12）を除いた部分 */
+/**
+ * 生命線の始点を、親指と人差し指のあいだの掌のふちまでたどる。
+ * 生命線の上のほうは曲がりが強く、しわも浅く切れぎれのことが多いので、線を1画素ずつのばすだけでは途中で止まる。
+ * そこで、いまの上端から、その向きをなめらかに引きついだ曲線（2次ベジェ）を、掌のふちの候補点それぞれへ引き、
+ * 曲線に沿ってしわがどれだけ続いているかで、最もよい始点を選ぶ。頭脳線と始点を共にすることが多いので、
+ * 頭脳線の始点は少し優先する。
+ */
+function extendLifeStart(map, t, headStart, heartPath) {
+  // 感情線の高さ（その u での v）。生命線は感情線より手首側を通る
+  const heartV = (u) => {
+    if (!heartPath?.length) return -Infinity;
+    let best = heartPath[0];
+    for (const p of heartPath) if (Math.abs(p[0] - u) < Math.abs(best[0] - u)) best = p;
+    return Math.abs(best[0] - u) < 0.06 ? best[1] : -Infinity;
+  };
+  const belowHeart = ([u, v]) => v > heartV(u) + 0.04;
+  // 感情線に触れている上端は、生命線ではない（ほかのしわへの乗りかえ）ので切り落とす
+  let path = t.path;
+  let cut = 0;
+  while (cut < path.length && !belowHeart(path[cut])) cut++;
+  if (cut) {
+    path = path.slice(cut);
+    if (path.length < 10) return t;
+    t = evaluatePath(map, path.map(([u, v]) => [toPxU(u), toPxV(v)]), true, t.score);
+  }
+  if (path.length < 10) return t;
+  const T = path[0];
+  // 頭脳線の始点と同じところから始まっていれば、それが始点
+  if (headStart && Math.hypot(T[0] - headStart[0], T[1] - headStart[1]) < 0.05) return t;
+  // すでに掌のふち近くから始まっていれば何もしない
+  const edgeU = (v) => {
+    const y = Math.round(toPxV(v));
+    if (y < 0 || y >= S) return null;
+    for (let x = 0; x < S; x++) if (map.mask[y * S + x]) { const u = fromPx(x, 0)[0]; return u < 0.2 ? u : null; }
+    return null;
+  };
+  const eT = edgeU(T[1]);
+  if (eT != null && T[0] - eT < 0.06) return t;
+  // 上端の向き（上へ進む向き）
+  const k = Math.min(path.length - 1, 10);
+  let dx = T[0] - path[k][0], dy = T[1] - path[k][1];
+  const dl = Math.hypot(dx, dy) || 1; dx /= dl; dy /= dl;
+  const cands = [];
+  // 生命線の始点は頭脳線の始点より上（指の側）には出ない
+  const vMin = Math.max(0.08, headStart ? headStart[1] - 0.01 : 0.08);
+  for (let v = vMin; v <= Math.min(0.42, T[1] - 0.03); v += 0.01) {
+    const e = edgeU(v);
+    if (e != null) cands.push({ p: [e + 0.025, v], head: false });
+  }
+  if (headStart && headStart[1] < T[1] - 0.02 && headStart[0] < T[0]) cands.push({ p: headStart, head: true });
+  const strengthNear = (u, v) => {
+    const cx = toPxU(u), cy = toPxV(v);
+    let m = -1;
+    for (let oy = -2; oy <= 2; oy++) for (let ox = -2; ox <= 2; ox++) {
+      const x = Math.round(cx + ox), y = Math.round(cy + oy);
+      if (x < 0 || y < 0 || x >= S || y >= S) continue;
+      const i = y * S + x;
+      if (!map.mask[i]) continue;
+      m = Math.max(m, map.strength[i]);
+    }
+    return m;
+  };
+  let best = null;
+  for (const c of cands) {
+    const E = c.p, L = Math.hypot(E[0] - T[0], E[1] - T[1]);
+    if (L < 0.04 || L > 0.32) continue;
+    // 上端の向きから大きく外れる始点は採らない（70度まで）
+    const cos = ((E[0] - T[0]) * dx + (E[1] - T[1]) * dy) / L;
+    if (cos < Math.cos((70 * Math.PI) / 180)) continue;
+    const C1 = [T[0] + dx * L * 0.5, T[1] + dy * L * 0.5];
+    const pts = [];
+    let on = 0, sum = 0, n = 0, outside = false;
+    for (let i = 1; i <= 40; i++) {
+      const s_ = i / 40, a = (1 - s_) ** 2, b = 2 * (1 - s_) * s_, d = s_ * s_;
+      const q = [a * T[0] + b * C1[0] + d * E[0], a * T[1] + b * C1[1] + d * E[1]];
+      const g = strengthNear(q[0], q[1]);
+      if (!belowHeart(q)) { outside = true; break; }
+      if (g < 0) { if (i < 36) outside = true; continue; }
+      pts.push(q); n++; sum += Math.min(g, 1.2); if (g >= 0.3) on++;
+    }
+    if (outside || n < 30) continue;
+    const cover = on / n, score = cover * (sum / n) + (c.head ? 0.12 : 0);
+    if (cover < (c.head ? 0.4 : 0.5)) continue;
+    if (!best || score > best.score) best = { score, pts };
+  }
+  if (!best) return t;
+  const joined = [...best.pts.reverse(), ...path];
+  const px = joined.map(([u, v]) => [toPxU(u), toPxV(v)]);
+  return evaluatePath(map, px, true, t.score);
+}
+
 function lifeTail(path) {
   let d = 0;
   for (let i = 1; i < path.length; i++) {
@@ -962,6 +1053,9 @@ export function detectLines(map) {
   const heartCeil = heartOk ? maskAbove(raw.heart_line.path, 0.025) : null;
   const block = orMask(maskAlong([...(heartOk ? [raw.heart_line.path] : []), ...(lifeOk ? [lifeTail(raw.life_line.path)] : [])], 3.5), heartCeil);
   raw.head_line = traceLine(map, CORRIDORS.head_line, block);
+  // 生命線の始点を、掌のふち（頭脳線の始点を優先）までたどる
+  if (lifeOk) raw.life_line = extendLifeStart(map, raw.life_line, raw.head_line && confidenceOf(raw.head_line, CORRIDORS.head_line) >= 0.5
+    ? raw.head_line.path.reduce((a, b) => (b[0] < a[0] ? b : a)) : null, heartOk ? raw.heart_line.path : null);
 
   // ますかけ線：頭脳線の通り道で見つかった線が感情線と同じで、別の頭脳線がない
   let transverse = false;
