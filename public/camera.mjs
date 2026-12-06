@@ -4,6 +4,7 @@
 // ・画像ファイル／スマートフォン標準カメラの写真も同じ基準で確かめる
 import { snapshot, inspect, inspectRobust, palmCanvas } from './vision.mjs';
 import { fuseRidgeMaps, detectLines } from './palmlines.mjs';
+import { OUTLINE, guideFrame, coverView } from './handshape.mjs';
 
 const HOLD_MS = 750;
 const BURST = 5, BURST_GAP = 110, KEEP = 3;
@@ -103,42 +104,50 @@ export function createCapture(opts) {
     ctx.clearRect(0, 0, overlay.width, overlay.height);
   }
 
+  // 手の形のガイド：手をどこに・どの大きさで写すかを、手のひらの輪郭で示す（左右の手で反転）。
+  // 追加撮影の拡大では、写すべき範囲が画面いっぱいになる大きさで描くので、指先や親指は画面からはみ出す。
+  // 探している部位は輪郭の中に点線の枠で示す。ガイドは映像の上に重ねるだけで、撮影の判定には使わない
+  const outlinePath = typeof Path2D === 'function' ? new Path2D(OUTLINE.replace(/\s*Z\s*$/, '')) : null;
   function drawGuide(r, ok, hold) {
     const W = video.videoWidth, H = video.videoHeight;
     if (!W) return;
     overlay.width = W; overlay.height = H;
     const ctx = overlay.getContext('2d');
     ctx.clearRect(0, 0, W, H);
-    const s = W / (r?.baseWidth || r?.canvas?.width || W);
-    const ox = r?.offset?.x || 0, oy = r?.offset?.y || 0;
-    if (r?.frame) {
-      // 追加撮影：大きく写す部位を枠で示す
-      if (state.mission?.region) {
-        const [u0, v0, u1, v1] = state.mission.region;
-        ctx.save();
-        ctx.beginPath();
-        [[u0, v0], [u1, v0], [u1, v1], [u0, v1]].forEach(([u, v], i) => { const [x, y] = r.frame.map(u, v); i ? ctx.lineTo((x - ox) * s, (y - oy) * s) : ctx.moveTo((x - ox) * s, (y - oy) * s); });
-        ctx.closePath();
-        ctx.lineWidth = Math.max(2, W / 320); ctx.setLineDash([8, 8]);
-        ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.stroke();
-        ctx.restore();
-      }
-      // 掌の輪郭（正規化座標の外周）を重ねる
-      const ring = [[0.02, 0.0], [0.5, -0.02], [0.92, 0.08], [1.02, 0.4], [0.92, 0.88], [0.6, 1.0], [0.3, 1.0], [0.06, 0.8], [-0.06, 0.45]];
-      ctx.beginPath();
-      ring.forEach(([u, v], i) => { const [x, y] = r.frame.map(u, v); i ? ctx.lineTo((x - ox) * s, (y - oy) * s) : ctx.moveTo((x - ox) * s, (y - oy) * s); });
-      ctx.closePath();
-      ctx.lineWidth = Math.max(3, W / 260);
-      ctx.setLineDash(ok ? [] : [14, 10]);
-      ctx.strokeStyle = ok ? 'rgba(194,162,107,.95)' : 'rgba(201,139,139,.85)';
-      ctx.stroke();
-      if (ok) { ctx.fillStyle = `rgba(255,253,248,${0.12 + 0.2 * hold})`; ctx.fill(); }
-    } else {
-      // 手が見つからないときは、手を置く位置の目安を示す
-      const cx = W / 2, cy = H * 0.55, rw = Math.min(W, H) * 0.32, rh = Math.min(W, H) * 0.36;
-      ctx.setLineDash([12, 12]); ctx.lineWidth = Math.max(2, W / 360); ctx.strokeStyle = 'rgba(255,255,255,.7)';
-      ctx.beginPath(); ctx.ellipse(cx, cy, rw, rh, 0, 0, Math.PI * 2); ctx.stroke();
+    const view = coverView(W, H, overlay.clientWidth, overlay.clientHeight);
+    const hand = state.expectedHand || r?.facing || 'LEFT';
+    const g = guideFrame({ W, H, view, hand, mission: state.mission });
+    const lw = Math.max(2.5, view.h / 220);
+    const detected = Boolean(r?.frame);
+    // 色：手が見つかる前は白、見つかって条件がそろうまではローズ、そろったら金色。
+    // 肌色や明るい背景でも暗い背景でも見えるよう、下にやわらかな縁取りを敷く
+    const color = ok ? 'rgba(194,162,107,.98)' : detected ? 'rgba(169,104,108,.95)' : 'rgba(255,253,248,.9)';
+    const halo = detected ? 'rgba(255,253,248,.5)' : 'rgba(59,48,44,.22)';
+    ctx.save();
+    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    if (outlinePath) {
+      const path = new Path2D();
+      path.addPath(outlinePath, new DOMMatrix(g.matrix));
+      ctx.setLineDash([]);
+      ctx.lineWidth = lw * 2.3; ctx.strokeStyle = halo;
+      ctx.stroke(path);
+      if (ok) { ctx.fillStyle = `rgba(255,253,248,${0.1 + 0.2 * hold})`; ctx.fill(path); }
+      ctx.setLineDash(ok ? [] : [lw * 3.5, lw * 2.5]);
+      ctx.lineWidth = lw; ctx.strokeStyle = color;
+      ctx.stroke(path);
     }
+    // 追加撮影：探している部位を枠で示す
+    if (state.mission?.region) {
+      const [u0, v0, u1, v1] = state.mission.region;
+      const [xa, ya] = g.map(u0, v0), [xb, yb] = g.map(u1, v1);
+      const x = Math.min(xa, xb), y = Math.min(ya, yb), w = Math.abs(xb - xa), h = Math.abs(yb - ya);
+      const rad = Math.min(w, h) * 0.08;
+      ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, w, h, rad) : ctx.rect(x, y, w, h);
+      ctx.fillStyle = 'rgba(255,253,248,.12)'; ctx.fill();
+      ctx.setLineDash([lw * 0.2, lw * 2.2]); ctx.lineWidth = lw * 1.2; ctx.strokeStyle = detected ? 'rgba(169,104,108,.9)' : 'rgba(255,253,248,.9)';
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   function loop() {
