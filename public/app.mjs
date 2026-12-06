@@ -651,6 +651,7 @@ function lineList(cards) {
     <li class="line-item ${c.detected ? '' : 'off'}" style="--c:${LINE_COLORS[c.key]}">
       <header><i></i><b>${c.name}</b><small>${c.detected ? `${c.shape}${c.fork ? '・枝分かれ' : ''}` : '見つからず'}</small></header>
       ${c.detected ? `<div class="mini-bars"><span>長さ</span><span class="bar"><i data-w="${c.length}"></i></span><span>濃さ</span><span class="bar"><i data-w="${c.clarity}"></i></span></div>` : ''}
+      ${c.route ? `<p class="line-route">${esc(c.route)}</p>` : ''}
       <p>${esc(c.text)}</p>
     </li>`).join('');
 }

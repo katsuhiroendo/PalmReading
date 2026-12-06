@@ -128,6 +128,13 @@ function addMonths(date, m) { const d = new Date(date.getFullYear(), date.getMon
 
 const ALL_LINES = { ...lineNames, ...secondaryLineNames };
 
+const FATE_START = { WRIST: '手首の近く', LIFE_LINE: '生命線', LUNA: '月丘（小指側の手首寄り）', MID_PALM: '掌の途中' };
+const FATE_END = { UNDER_MIDDLE: '中指のつけ根（土星丘）', HEART_LINE: '感情線のあたり', HEAD_LINE: '頭脳線のあたり', MID_PALM: '掌の中ほど' };
+function routeOf(f) {
+  const a = FATE_START[f.start_zone], b = FATE_END[f.end_zone];
+  return a && b ? `${a}から${b}まで` : null;
+}
+
 function lineCards(features, knowledge) {
   return Object.entries(ALL_LINES).map(([key, name]) => {
     const f = features[key];
@@ -137,6 +144,8 @@ function lineCards(features, knowledge) {
       shape: f.shape_model === 'STRAIGHT' ? 'まっすぐ' : 'ゆるやかな弧',
       text: lineReading(knowledge.rules[key], f) || '線の候補が見つかりました。形を図で確かめてみましょう。',
       fork: f.branch_type && f.branch_type !== 'UNASSESSED',
+      // 運命線は、どこから始まりどこで終わるかを添える
+      route: key === 'fate_line' ? routeOf(f) : null,
     };
   });
 }

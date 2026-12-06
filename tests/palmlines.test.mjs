@@ -1,7 +1,13 @@
 // 合成した手のひら画像で、線の検出が「正しい場所に、なめらかな線として」見つかるかを確かめる
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { TRUE, makeImage, analyze } from './synthetic-palm.mjs';
+import { fateStartZone } from '../public/palmlines.mjs';
+import { lineReading } from '../public/reading.mjs';
+import { encodeHand, decodeHand } from '../public/palmcode.mjs';
+
+const KNOWLEDGE = JSON.parse(readFileSync(new URL('../public/knowledge.json', import.meta.url)));
 
 /** 検出した線の各点から、本物の線までの距離（掌の幅を1とした単位）の平均 */
 function meanError(path, key) {
@@ -194,9 +200,27 @@ test('the fate line runs from near the wrist across the head and heart lines up 
     assert.ok(top[1] < 0.06 && Math.abs(top[0] - 0.4) < 0.04, `fate line reaches the middle finger (top at ${top.map((v) => v.toFixed(2))}, seed ${seed})`);
     assert.ok(bottom[1] > 0.88, `fate line starts near the wrist (bottom at ${bottom.map((v) => v.toFixed(2))})`);
     assert.equal(full.features.fate_line.end_zone, 'UNDER_MIDDLE');
+    assert.equal(full.features.fate_line.start_zone, 'WRIST');
+    // 鑑定には「手首の近くから」「中指のつけ根まで」の読み方が入る
+    const text = lineReading(KNOWLEDGE.rules.fate_line, full.features.fate_line);
+    assert.match(text, /手首の近く/);
+    assert.match(text, /中指のつけ根/);
+    // URL・QR から組み立て直しても、始まりと終わりは変わらない
+    const back = decodeHand(encodeHand(full));
+    assert.equal(back.features.fate_line.start_zone, 'WRIST');
+    assert.equal(back.features.fate_line.end_zone, 'UNDER_MIDDLE');
     assert.ok(meanError2(p, fate) < 0.03, 'the fate line stays on the crease');
     const short = analyze(makeImage({ seed, extra: { fate: shortFate } })).paths.fate_line;
     assert.ok(short, 'short fate line found');
     assert.ok(Math.abs(short[short.length - 1][1] - 0.4) < 0.05, `a fate line ending near the head line is not extended (top v=${short[short.length - 1][1].toFixed(2)}, seed ${seed})`);
   }
+});
+
+test('the start of the fate line is named from where it begins', () => {
+  const life = Array.from({ length: 40 }, (_, k) => { const t = k / 39; return [0.06 + 0.25 * t - 0.1 * t * t, 0.15 + 0.8 * t]; });
+  assert.equal(fateStartZone([[0.45, 0.95], [0.42, 0.3]], life), 'WRIST');
+  assert.equal(fateStartZone([[0.66, 0.8], [0.45, 0.3]], life), 'LUNA');
+  assert.equal(fateStartZone([[0.45, 0.65], [0.42, 0.3]], life), 'MID_PALM');
+  assert.equal(fateStartZone([life[30], [0.42, 0.3]], life), 'LIFE_LINE');
+  assert.equal(fateStartZone(null), 'UNASSESSED');
 });

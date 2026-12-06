@@ -866,6 +866,18 @@ export function endZone(name, [x, y]) {
   return { sun_line: 'UNDER_RING', mercury_line: 'UNDER_LITTLE' }[name] || 'UNASSESSED';
 }
 
+/**
+ * 運命線の始まり（下端）がどこか。fatePath は手首側が先頭。
+ * LIFE_LINE: 生命線から立ち上がる / WRIST: 手首の近く / LUNA: 小指側の手首寄りのふくらみ（月丘）/ MID_PALM: 掌の途中から
+ */
+export function fateStartZone(fatePath, lifePath = null) {
+  if (!fatePath?.length) return 'UNASSESSED';
+  const [u, v] = fatePath[0];
+  if (lifePath?.length && lifePath.some(([a, b]) => Math.hypot(a - u, b - v) <= 0.04)) return 'LIFE_LINE';
+  if (u >= 0.58 && v >= 0.6) return 'LUNA';
+  return v >= 0.82 ? 'WRIST' : 'MID_PALM';
+}
+
 /** 線の「くっきり度」0..1（稜線の強さと連続性から） */
 const clarityOf = (t) => round(clamp(0.55 * clamp((t.support - 0.35) / 0.9, 0, 1) + 0.45 * t.coverage, 0, 1));
 
@@ -1231,6 +1243,8 @@ export function detectLines(map) {
     const m = maskAlong([path], 4);
     for (let i = 0; i < used.length; i++) used[i] = used[i] || m[i];
   }
+
+  if (paths.fate_line) features.fate_line.start_zone = fateStartZone(paths.fate_line, paths.life_line);
 
   // 分岐：頭脳線の終点の二股、生命線の後半の枝
   for (const name of ['head_line', 'life_line']) {

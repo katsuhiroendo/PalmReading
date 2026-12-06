@@ -1,6 +1,6 @@
 // 検出した掌線を短い文字列にする／文字列から測定値を組み立て直す
 // 診断は必ず「文字列から組み立て直した測定値」で行うので、保存した URL・QR・記録から開いても同じ結果になります。
-import { U0, U1, V0, V1, LINE_KEYS, measure, endZone } from './palmlines.mjs';
+import { U0, U1, V0, V1, LINE_KEYS, measure, endZone, fateStartZone } from './palmlines.mjs';
 
 const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const enc = (n) => A[Math.max(0, Math.min(63, Math.round(n)))];
@@ -88,6 +88,8 @@ export function decodeHand(s) {
     features[key] = f;
   }
   if (i !== s.length) throw new Error('long');
+  // 運命線の始まり（生命線から・手首の近く・月丘・掌の途中）は、生命線との位置関係から組み立て直す
+  if (paths.fate_line) features.fate_line.start_zone = fateStartZone(paths.fate_line, paths.life_line);
   const head = paths.head_line, life = paths.life_line;
   features.special_marks = { transverse_crease: paths.transverse ? 'CANDIDATE' : head && paths.heart_line ? 'SEPARATE' : 'UNRESOLVED' };
   if (head && life) {
