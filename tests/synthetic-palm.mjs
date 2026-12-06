@@ -18,7 +18,8 @@ function rng(seed) { let a = seed; return () => { a = (a * 1664525 + 1013904223)
 
 // gaps: { 線: [[t0, t1], ...] } その区間を描かない（途中で途切れた線）
 // fragments: [線, ...] 短い線が少しずつずれて連なる形で描く（細かな線の集まり）
-export function makeImage({ lines = Object.keys(TRUE), seed = 1, depth = 42, noise = 14, view = NORMAL, gaps = {}, fragments = [] } = {}) {
+export function makeImage({ lines = Object.keys(TRUE), seed = 1, depth = 42, noise = 14, view = NORMAL, gaps = {}, fragments = [], extra = {} } = {}) {
+  const SHAPES = { ...TRUE, ...extra };
   const toImg = toImgOf(view);
   const zoom = view.sx / NORMAL.sx;
   const R = Math.ceil(12 * zoom), s2 = 16 * zoom * zoom;
@@ -28,17 +29,17 @@ export function makeImage({ lines = Object.keys(TRUE), seed = 1, depth = 42, noi
   // 肌のきめ（細かなノイズ）と、ゆるやかな明るさのむら
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) shade[y * W + x] = (rand() - 0.5) * noise + 10 * Math.sin(x / 210) * Math.cos(y / 260);
   // 線：太さ σ≈4px の暗いしわ
-  for (const key of lines) {
+  for (const key of [...lines, ...Object.keys(extra)]) {
     const N = 600 * zoom;
     for (let k = 0; k <= N; k++) {
       const t = k / N;
       if ((gaps[key] || []).some(([a, b]) => t >= a && t <= b)) continue;
-      let [cx, cy] = toImg(...TRUE[key](t));
+      let [cx, cy] = toImg(...SHAPES[key](t));
       if (fragments.includes(key)) {
         // 14本の短い線。1本おきに横へ約4画素ずらし、線と線のあいだに小さなすき間
         const seg = Math.floor(t * 14), frac = t * 14 - seg;
         if (frac > 0.82) continue;
-        const [nx, ny] = toImg(...TRUE[key](Math.min(1, t + 0.002)));
+        const [nx, ny] = toImg(...SHAPES[key](Math.min(1, t + 0.002)));
         const tx = nx - cx, ty = ny - cy, tl = Math.hypot(tx, ty) || 1;
         const off = (seg % 2 ? 4 : -4) * zoom;
         cx += (-ty / tl) * off; cy += (tx / tl) * off;

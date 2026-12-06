@@ -639,7 +639,7 @@ function refineLine(map, spec, pathNorm, suppress) {
       }
       if (best < RIDGE_LOW || Math.abs(bd) / g > 0.35) continue;
       // 再開した先が6画素のうち5画素以上つづくこと（点状のノイズに飛びつかない）
-      let ok = 0, c = pred + bd;
+      let ok = 0, sum = 0, c = pred + bd;
       for (let t = 1; t <= 6; t++) {
         let bt = -1, btd = 0;
         for (let d = -1.5; d <= 1.5; d += 0.5) {
@@ -648,20 +648,26 @@ function refineLine(map, spec, pathNorm, suppress) {
           if (gn > bt) { bt = gn; btd = d; }
         }
         if (bt >= RIDGE_LOW) { ok++; c += btd * 0.5; }
+        sum += Math.max(0, bt);
       }
-      if (ok >= 5) return { g, c: pred + bd };
+      // 地肌のきめではなく、はっきりしたしわが再開していること
+      if (ok >= 5 && sum / 6 >= 0.5) return { g, c: pred + bd };
     }
     return null;
   };
+  // のばせる範囲：その線の通り道の両端まで（少しの余裕）。1回にのばすのは元の長さの40%まで（実写の細かなしわを伝って走りすぎない）
+  const axLo = Math.max(1, Math.round((vertical ? toPxV(spec.range[0]) : toPxU(spec.range[0])) - 0.03 * PX));
+  const axHi = Math.min(S - 2, Math.round((vertical ? toPxV(spec.range[1]) : toPxU(spec.range[1])) + 0.03 * PX));
+  const maxExtend = Math.max(12, Math.round(0.4 * (A[A.length - 1] - A[0])));
   const extend = (dir) => {
-    let miss = 0, added = 0;
-    for (let step = 0; step < 140; step++) {
+    let miss = 0, added = 0, bridges = 0;
+    for (let step = 0; step < maxExtend; step++) {
       const n = C.length;
       const k0 = dir > 0 ? n - 1 : 0;
       const k1 = dir > 0 ? Math.max(0, n - 7) : Math.min(n - 1, 6);
       const slope = (C[k0] - C[k1]) / ((A[k0] - A[k1]) || 1);
       const a = A[k0] + dir, pred = C[k0] + slope * dir;
-      if (a < 1 || a > S - 2) break;
+      if (a < axLo || a > axHi) break;
       // 細かな線が少しずつずれて連なる線も拾えるよう、横に ±2 画素まで探す
       let best = -1, bd = 0;
       for (let d = -2; d <= 2; d += 0.5) {
@@ -679,8 +685,9 @@ function refineLine(map, spec, pathNorm, suppress) {
         for (let t = 0; t < miss; t++) { if (dir > 0) { A.pop(); C.pop(); } else { A.shift(); C.shift(); } added--; }
         const m = C.length, e = dir > 0 ? m - 1 : 0, f = dir > 0 ? Math.max(0, m - 13) : Math.min(m - 1, 12);
         const sl = (C[e] - C[f]) / ((A[e] - A[f]) || 1);
-        const r = resumeAhead(dir, A[e], C[e], sl);
-        if (!r) break;
+        const r = bridges < 2 ? resumeAhead(dir, A[e], C[e], sl) : null;
+        if (!r || A[e] + dir * (r.g + 6) < axLo || A[e] + dir * (r.g + 6) > axHi) break;
+        bridges++;
         // 途切れをまっすぐ埋める（最後の平滑化でなめらかな曲線になる）
         for (let t = 1; t <= r.g; t++) {
           const at = A[e] + dir * t, ct = C[e] + (r.c - C[e]) * (t / r.g);
@@ -906,6 +913,28 @@ function maskAbove(path, margin = 0.02) {
   }
   return m;
 }
+/** 縦の線より親指側（u が小さい側）を覆う。縦の補助線どうしが交差しないようにする（線のある高さだけ） */
+function maskThumbSideOf(path, margin = 0.025) {
+  const m = new Uint8Array(S * S);
+  if (!path?.length) return m;
+  const pts = [...path].sort((a, b) => a[1] - b[1]);
+  const v0 = pts[0][1] - 0.04, v1 = pts[pts.length - 1][1] + 0.04;
+  const uAt = (v) => {
+    if (v <= pts[0][1]) return pts[0][0];
+    if (v >= pts[pts.length - 1][1]) return pts[pts.length - 1][0];
+    let j = 1;
+    while (pts[j][1] < v) j++;
+    const f = (v - pts[j - 1][1]) / ((pts[j][1] - pts[j - 1][1]) || 1);
+    return pts[j - 1][0] + (pts[j][0] - pts[j - 1][0]) * f;
+  };
+  for (let y = 0; y < S; y++) {
+    const [, v] = fromPx(0, y);
+    if (v < v0 || v > v1) continue;
+    const lim = toPxU(uAt(v) + margin);
+    for (let x = 0; x < S && x <= lim; x++) m[y * S + x] = 1;
+  }
+  return m;
+}
 const orMask = (...ms) => { const o = new Uint8Array(S * S); for (const m of ms) if (m) for (let i = 0; i < o.length; i++) o[i] |= m[i]; return o; };
 
 const MIN_PROMINENCE = 2.4;
@@ -961,8 +990,16 @@ export function detectLines(map) {
   for (const name of ['fate_line', 'sun_line', 'mercury_line']) {
     const spec = CORRIDORS[name];
     // 運命線は手首側から上へのび、感情線の上（指のつけ根の側）には出ない
-    const t0 = traceLine(map, spec, name === 'fate_line' ? orMask(used, aboveHeart) : used);
-    const t = t0 && name === 'fate_line' && Math.max(...t0.path.map((p) => p[1])) < 0.55 ? null : t0;
+    // 太陽線は運命線より小指側、水星線は運命線・太陽線より小指側を通る（縦の補助線どうしは交差しない）
+    const sideBlock = name === 'fate_line' ? aboveHeart
+      : orMask(...['fate_line', 'sun_line'].filter((k) => k !== name && paths[k]).map((k) => maskThumbSideOf(paths[k])));
+    const t0 = traceLine(map, spec, orMask(used, sideBlock));
+    let t = t0 && name === 'fate_line' && Math.max(...t0.path.map((p) => p[1])) < 0.55 ? null : t0;
+    // 太陽線は薬指へほぼまっすぐ上る線。大きく斜めのしわ（ほかの線の一部）は太陽線としない
+    if (t && name === 'sun_line') {
+      const a = t.path[0], b = t.path[t.path.length - 1];
+      if (Math.abs(b[0] - a[0]) > 0.45 * Math.abs(b[1] - a[1])) t = null;
+    }
     const conf = confidenceOf(t, spec);
     if (!t || conf < 0.55 || t.length < spec.minLen || t.coverage < 0.6 || prominence(map, t.path) < MIN_PROMINENCE + 0.2) {
       features[name] = { status: 'UNRESOLVED', confidence: round(conf) };

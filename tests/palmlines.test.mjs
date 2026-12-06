@@ -96,3 +96,33 @@ test('a line made of short, slightly offset pieces is read as one line', () => {
     }
   }
 });
+
+test('vertical lines on the little-finger side never cross, and a slanted crease is not taken for the sun line', () => {
+  const lerp = (a, b) => (t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+  const extra = {
+    fate: lerp([0.5, 0.95], [0.43, 0.3]),
+    mercury: lerp([0.7, 0.85], [0.84, 0.14]),
+    diagonal: lerp([0.86, 0.22], [0.46, 0.88]), // 両方を斜めに横切るしわ
+  };
+  const crosses = (a, b) => {
+    const uAt = (p, v) => p.reduce((best, q) => (Math.abs(q[1] - v) < Math.abs(best[1] - v) ? q : best))[0];
+    const lo = Math.max(Math.min(...a.map((p) => p[1])), Math.min(...b.map((p) => p[1])));
+    const hi = Math.min(Math.max(...a.map((p) => p[1])), Math.max(...b.map((p) => p[1])));
+    if (hi - lo < 0.05) return false;
+    const signs = new Set();
+    for (let v = lo; v <= hi; v += 0.01) signs.add(Math.sign(uAt(a, v) - uAt(b, v)));
+    return signs.has(1) && signs.has(-1);
+  };
+  for (const seed of [1, 2, 4]) {
+    const { paths } = analyze(makeImage({ seed, extra }));
+    const keys = ['fate_line', 'sun_line', 'mercury_line'].filter((k) => paths[k]);
+    // 斜めのしわの一部を太陽線（薬指へほぼまっすぐ上る線）と取りちがえない
+    if (paths.sun_line) {
+      const a = paths.sun_line[0], b = paths.sun_line[paths.sun_line.length - 1];
+      assert.ok(Math.abs(b[0] - a[0]) <= 0.45 * Math.abs(b[1] - a[1]), `a slanted crease was read as the sun line (seed ${seed})`);
+    }
+    for (let i = 0; i < keys.length; i++) for (let j = i + 1; j < keys.length; j++) {
+      assert.ok(!crosses(paths[keys[i]], paths[keys[j]]), `${keys[i]} and ${keys[j]} cross (seed ${seed})`);
+    }
+  }
+});
