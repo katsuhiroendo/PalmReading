@@ -620,19 +620,53 @@ function refineLine(map, spec, pathNorm, suppress) {
   }
   // (3) 両端をのばす・切る
   const strong = (k) => gainAt(k, C[k]) >= RIDGE_LOW;
+  // 途切れの先に、同じ向きでしわがはっきり再開するか（始点と終点がはっきりしていれば、途中が切れていても1本の線）
+  const MAX_GAP = Math.round(0.13 * PX);
+  const resumeAhead = (dir, a0, c0, slope) => {
+    for (let g = 3; g <= MAX_GAP; g++) {
+      const a = a0 + dir * g;
+      if (a < 1 || a + dir * 6 < 1 || a > S - 2 || a + dir * 6 > S - 2) return null;
+      const pred = c0 + slope * dir * g;
+      // 途切れの部分も掌の中・探してよい範囲の中であること
+      const [gx, gy] = xy(a, pred);
+      if (!inHard(pred) || !map.mask[Math.round(gy) * S + Math.round(gx)]) return null;
+      const win = 1.5 + 0.1 * g;
+      let best = -1, bd = 0;
+      for (let d = -win; d <= win; d += 0.5) {
+        const [x, y] = xy(a, pred + d);
+        const gn = inHard(pred + d) ? ridgeGain(map, x, y, vertical ? slope : 1, vertical ? 1 : slope, suppress) : -1;
+        if (gn > best) { best = gn; bd = d; }
+      }
+      if (best < RIDGE_LOW || Math.abs(bd) / g > 0.35) continue;
+      // 再開した先が6画素のうち5画素以上つづくこと（点状のノイズに飛びつかない）
+      let ok = 0, c = pred + bd;
+      for (let t = 1; t <= 6; t++) {
+        let bt = -1, btd = 0;
+        for (let d = -1.5; d <= 1.5; d += 0.5) {
+          const [x, y] = xy(a + dir * t, c + slope * dir * t + d);
+          const gn = ridgeGain(map, x, y, vertical ? slope : 1, vertical ? 1 : slope, suppress);
+          if (gn > bt) { bt = gn; btd = d; }
+        }
+        if (bt >= RIDGE_LOW) { ok++; c += btd * 0.5; }
+      }
+      if (ok >= 5) return { g, c: pred + bd };
+    }
+    return null;
+  };
   const extend = (dir) => {
     let miss = 0, added = 0;
-    for (let step = 0; step < 60; step++) {
+    for (let step = 0; step < 140; step++) {
       const n = C.length;
       const k0 = dir > 0 ? n - 1 : 0;
       const k1 = dir > 0 ? Math.max(0, n - 7) : Math.min(n - 1, 6);
       const slope = (C[k0] - C[k1]) / ((A[k0] - A[k1]) || 1);
       const a = A[k0] + dir, pred = C[k0] + slope * dir;
       if (a < 1 || a > S - 2) break;
+      // 細かな線が少しずつずれて連なる線も拾えるよう、横に ±2 画素まで探す
       let best = -1, bd = 0;
-      for (let d = -1.5; d <= 1.5; d += 0.5) {
+      for (let d = -2; d <= 2; d += 0.5) {
         const [x, y] = xy(a, pred + d);
-        const g = inHard(pred + d) ? ridgeGain(map, x, y, vertical ? slope : 1, vertical ? 1 : slope, suppress) : -1;
+        const g = inHard(pred + d) ? ridgeGain(map, x, y, vertical ? slope : 1, vertical ? 1 : slope, suppress) - 0.03 * Math.abs(d) : -1;
         if (g > best) { best = g; bd = d; }
       }
       if (best < 0) break;                 // 掌の外・ほかの線・探してよい範囲の外
@@ -640,7 +674,21 @@ function refineLine(map, spec, pathNorm, suppress) {
       if (dir > 0) { A.push(a); C.push(c); } else { A.unshift(a); C.unshift(c); }
       added++;
       miss = best >= RIDGE_LOW ? 0 : miss + 1;
-      if (miss > 4) break;
+      if (miss > 4) {
+        // 弱い部分をいったん戻し、最後のはっきりした点から先で線が再開するかを見る
+        for (let t = 0; t < miss; t++) { if (dir > 0) { A.pop(); C.pop(); } else { A.shift(); C.shift(); } added--; }
+        const m = C.length, e = dir > 0 ? m - 1 : 0, f = dir > 0 ? Math.max(0, m - 13) : Math.min(m - 1, 12);
+        const sl = (C[e] - C[f]) / ((A[e] - A[f]) || 1);
+        const r = resumeAhead(dir, A[e], C[e], sl);
+        if (!r) break;
+        // 途切れをまっすぐ埋める（最後の平滑化でなめらかな曲線になる）
+        for (let t = 1; t <= r.g; t++) {
+          const at = A[e] + dir * t, ct = C[e] + (r.c - C[e]) * (t / r.g);
+          if (dir > 0) { A.push(at); C.push(ct); } else { A.unshift(at); C.unshift(ct); }
+          added++;
+        }
+        miss = 0;
+      }
     }
     // のばした先の弱い部分を戻す
     for (let t = 0; t < added && C.length > 6; t++) {
@@ -674,9 +722,9 @@ function smooth(path, vertical) {
 }
 
 function sampleAcross(map, x, y, vertical) {
-  // 平滑化で半画素ずれても拾えるよう、横断方向に ±1 画素の最大値をとる
+  // 平滑化のずれや、細かな線が少しずつずれて連なる線も拾えるよう、横断方向に ±2 画素の最大値をとる
   let m = 0, c = 0;
-  for (let d = -1; d <= 1; d++) {
+  for (let d = -2; d <= 2; d++) {
     const xx = Math.round(vertical ? x + d : x), yy = Math.round(vertical ? y : y + d);
     if (xx < 0 || yy < 0 || xx >= S || yy >= S) continue;
     const i = yy * S + xx;
@@ -708,7 +756,7 @@ function evaluatePath(map, path, vertical, score) {
 /** 線の確からしさ（0..1）。連続して見えた割合・稜線の強さ・長さの組み合わせ */
 export function confidenceOf(t, spec) {
   if (!t) return 0;
-  const z = 5.5 * (t.coverage - 0.55) + 3.2 * (t.support - 0.6) + 7 * (t.length - spec.minLen) - 6 * Math.max(0, t.longestGap - 0.06);
+  const z = 5.5 * (t.coverage - 0.55) + 3.2 * (t.support - 0.6) + 7 * (t.length - spec.minLen) - 4 * Math.max(0, t.longestGap - 0.1);
   return 1 / (1 + Math.exp(-z));
 }
 

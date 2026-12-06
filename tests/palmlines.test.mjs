@@ -64,3 +64,35 @@ test('the head line never runs above the heart line', () => {
     }
   }
 });
+
+/** 線の両端が本物の両端からどれだけ離れているか（大きい方） */
+function endError(path, key) {
+  const ends = [TRUE[key](0), TRUE[key](1)];
+  return Math.max(...[path[0], path[path.length - 1]].map((p) => Math.min(...ends.map(([a, b]) => Math.hypot(p[0] - a, p[1] - b)))));
+}
+
+test('a line broken in the middle is joined into one smooth line from its start to its end', () => {
+  const gaps = { life_line: [[0.42, 0.56]], head_line: [[0.45, 0.58]] };
+  for (const seed of [1, 3]) {
+    const { paths, features } = analyze(makeImage({ seed, gaps }));
+    for (const key of Object.keys(gaps)) {
+      assert.ok(paths[key], `${key} (seed ${seed}) should be found`);
+      assert.equal(features[key].status, 'DETECTED');
+      const e = endError(paths[key], key);
+      assert.ok(e < 0.07, `${key} (seed ${seed}) should run past the gap to its real end (end off by ${e.toFixed(3)})`);
+      assert.ok(meanError(paths[key], key) < 0.035, `${key} stays on the crease`);
+    }
+  }
+});
+
+test('a line made of short, slightly offset pieces is read as one line', () => {
+  for (const seed of [1, 6]) {
+    const { paths } = analyze(makeImage({ seed, fragments: ['heart_line', 'life_line'] }));
+    for (const key of ['heart_line', 'life_line']) {
+      assert.ok(paths[key], `${key} (seed ${seed}) should be found`);
+      const e = endError(paths[key], key);
+      assert.ok(e < 0.07, `${key} (seed ${seed}) end off by ${e.toFixed(3)}`);
+      assert.ok(meanError(paths[key], key) < 0.035, `${key} mean error ${meanError(paths[key], key).toFixed(3)}`);
+    }
+  }
+});

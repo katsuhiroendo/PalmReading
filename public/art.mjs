@@ -115,8 +115,10 @@ export const Music = {
     } else el.volume = 0;
     document.addEventListener('visibilitychange', () => {
       if (!this.el) return;
-      if (document.hidden) this.el.pause(); else if (this.playing) this.el.play().catch(() => {});
+      if (document.hidden) this.el.pause(); else if (this.playing && this.wanted && Sound.enabled) this.el.play().catch(() => {});
     });
+    // ページを離れるときは必ず止める
+    window.addEventListener('pagehide', () => { this.el?.pause(); });
   },
   _vol(v, sec) {
     if (this.gain) {
@@ -129,16 +131,24 @@ export const Music = {
       this.fadeTimer = setInterval(() => { i++; el.volume = Math.min(1, Math.max(0, from + (v - from) * (i / steps))); if (i >= steps) clearInterval(this.fadeTimer); }, 1000 / 30);
     }
   },
+  wanted: false,
   start() {
     if (!Sound.enabled) return;
     this.setup();
+    this.wanted = true;
     if (Sound.ctx && Sound.ctx.state === 'suspended') Sound.ctx.resume();
-    this.el.play().then(() => { this.playing = true; this._vol(this.level, 3); }).catch(() => { this.playing = false; });
+    if (this.playing) return;
+    this.el.play().then(() => {
+      // 再生が始まるまでのあいだに音を切られたら、すぐ止める
+      if (!this.wanted || !Sound.enabled) { this.el.pause(); return; }
+      this.playing = true; this._vol(this.level, 3);
+    }).catch(() => { this.playing = false; });
   },
   stop(sec = 1.2) {
-    if (!this.el || !this.playing) return;
+    this.wanted = false;
+    if (!this.el) return;
     this.playing = false; this._vol(0, sec);
-    setTimeout(() => { if (!this.playing) this.el.pause(); }, sec * 1000 + 50);
+    setTimeout(() => { if (!this.wanted) this.el.pause(); }, sec * 1000 + 50);
   },
   duck() {
     if (!this.playing || !this.gain) return;
