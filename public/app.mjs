@@ -4,6 +4,7 @@ import { loadModel } from './vision.mjs';
 import { createCapture, analyzeImageFile } from './camera.mjs';
 import { encodeHand, decodeHand } from './palmcode.mjs';
 import { LINE_KEYS } from './palmlines.mjs';
+import { nextMission, missingLines, mergeShots, MAX_EXTRA_SHOTS } from './missions.mjs';
 import { chooseQuestion, diagnose } from './engine.mjs';
 import { ADAPT_LEAD, THEMES, DOMINANT } from './data.mjs';
 import * as SH from './share.mjs';
@@ -25,7 +26,7 @@ const STEPS = [
 const state = {
   profile: { name: '', dominant: null, theme: null, birthday: '' }, pstep: 0,
   step: -1, hands: { innate: null, acquired: null }, skipped: false, answers: {}, qviews: {},
-  pending: null, view: 'photo', result: null, hash: '', restored: false, own: false,
+  session: null, usedCamera: false, view: 'photo', result: null, hash: '', restored: false, own: false,
   model: null, capture: null, stopHero: null, knowledge: null, resultHand: 'acquired',
 };
 
@@ -148,18 +149,42 @@ function startBreath() {
 }
 
 // ---------- 撮影 ----------
+// 1枚目を撮ったあと、見つからない線があれば「撮影条件を変えた追加撮影」で探す（missions.mjs）。
+// 撮った写真はすべて同じ掌の座標にそろえてあるので、線ごとに最もはっきり写った写真から選び直す。
 function ensureModel() {
   state.modelPromise ??= loadModel().then((m) => { state.model = m; return m; }).catch((e) => { state.modelPromise = null; throw e; });
   return state.modelPromise;
 }
 
+const TIPS_HTML = document.querySelector('.tips')?.innerHTML || '';
+const CHECK_LABELS = { hand: '手の向き', size: '大きさ', angle: '角度', light: '明るさ', focus: 'ピント' };
+
 function renderCapture(which) {
-  const hand = handOf(which);
+  state.session = { which, hand: handOf(which), shots: [], tried: new Set(), baseline: null, mission: null, merged: null };
+  renderCaptureScreen();
+}
+
+/** 撮影画面（1枚目／追加撮影の共通） */
+function renderCaptureScreen() {
+  const ses = state.session;
+  const { which, hand, mission } = ses;
   const k = state.knowledge?.hands || {};
-  $('#capLayer').textContent = which === 'innate' ? '1 / 2 ・ 生まれ持った手' : '2 / 2 ・ 利き手';
-  $('#capTitle').textContent = `${HAND_JA[hand]}の手のひらを撮りましょう`;
-  $('#capStory').innerHTML = `${esc(which === 'innate' ? k.innate : k.acquired)}<br>枠の中に手のひらを向けて、少しのあいだ止めてください。条件がそろうと<em>自動で撮影</em>します。`;
-  $('#skipHand').hidden = which !== 'acquired';
+  const n = ses.shots.length;
+  if (mission) {
+    $('#capLayer').textContent = `${HAND_JA[hand]} ・ 追加撮影 ${n} / ${MAX_EXTRA_SHOTS}`;
+    $('#capTitle').textContent = mission.title;
+    $('#capStory').innerHTML = `探している線：<em>${esc(mission.lines)}</em><br>枠で示した場所を手がかりに、条件がそろうと<em>自動で撮影</em>します。`;
+    document.querySelector('.tips').innerHTML = mission.steps.map((t, i) => `<li><b>${['一', '二', '三'][i]}</b>${esc(t)}</li>`).join('');
+  } else {
+    $('#capLayer').textContent = which === 'innate' ? '1 / 2 ・ 生まれ持った手' : '2 / 2 ・ 利き手';
+    $('#capTitle').textContent = `${HAND_JA[hand]}の手のひらを撮りましょう`;
+    $('#capStory').innerHTML = `${esc(which === 'innate' ? k.innate : k.acquired)}<br>枠の中に手のひらを向けて、少しのあいだ止めてください。条件がそろうと<em>自動で撮影</em>します。`;
+    document.querySelector('.tips').innerHTML = TIPS_HTML;
+  }
+  const labels = { ...CHECK_LABELS, ...(mission?.labels || {}) };
+  document.querySelectorAll('#checks li').forEach((li) => { li.textContent = labels[li.dataset.k]; li.classList.remove('ok', 'ng'); });
+  $('#skipHand').hidden = !mission && which !== 'acquired';
+  $('#skipHand').textContent = mission ? '追加撮影をやめて、見つかった線で進む' : 'この手は撮らずに、片手で鑑定する';
   $('#capStatus').textContent = '';
   $('#vfIdle').hidden = false;
   $('#vfMsg').hidden = true;
@@ -168,14 +193,17 @@ function renderCapture(which) {
   $('#camBtn').hidden = false; $('#camBtn').disabled = false; $('#camBtn').textContent = 'カメラをひらく';
   $('#nativeCamBtn').hidden = !matchMedia('(pointer: coarse)').matches;
   $('#video').classList.remove('live');
-  document.querySelectorAll('#checks li').forEach((li) => li.classList.remove('ok', 'ng'));
-  // 置き方の見本（線なしの手）
+  // 置き方の見本：1枚目は線なしの手、追加撮影は見つかった線と大きく写す部位
   const host = $('#vfHand');
   host.innerHTML = '<canvas></canvas>';
-  drawPalm(host.firstChild, {}, {}, { hand, scale: 0.6 });
+  const m = ses.merged;
+  drawPalm(host.firstChild, m ? m.paths : {}, {}, { hand, scale: 0.6, region: mission?.region });
+  state.capture?.setMission(mission, ses.baseline);
   if (state.capture) state.capture.expectedHand = hand;
   show('capture');
   ensureModel().catch((e) => { $('#capStatus').textContent = e.message; });
+  // 追加撮影では、さっきまでカメラを使っていたらそのまま開く
+  if (mission && state.usedCamera) openCamera(state.capture?.facing);
 }
 
 function setChecks(checks) {
@@ -192,35 +220,36 @@ async function openCamera(facing) {
   $('#capStatus').textContent = '手の検出モデルを読み込んでいます…';
   try {
     const model = await ensureModel();
-    const hand = handOf(STEPS[state.step].which);
+    const ses = state.session;
     state.capture ??= createCapture({
-      video: $('#video'), overlay: $('#overlay'), model, expectedHand: hand,
-      onStatus: ({ checks, message, hold, detected, shooting }) => {
+      video: $('#video'), overlay: $('#overlay'), model, expectedHand: ses.hand,
+      onStatus: ({ checks, message, hold, shooting }) => {
         if (checks !== null) setChecks(checks);
         const msg = $('#vfMsg');
         msg.hidden = !message; msg.textContent = message || '';
         $('#holdRing').classList.toggle('show', hold > 0);
         $('#holdRing .arc').style.strokeDashoffset = String(119.4 * (1 - hold));
         if (shooting) $('#capStatus').textContent = '';
-        else if (!detected) $('#capStatus').textContent = '';
       },
       onShutter: () => {
         const f = $('#flash'); f.classList.remove('go'); void f.offsetWidth; f.classList.add('go');
         Sound.shutter();
       },
-      onCaptured: (out) => toReview(out),
+      onCaptured: (out) => handleShot(out),
       onError: (e) => { $('#capStatus').textContent = e.message || '撮影できませんでした'; },
     });
-    state.capture.expectedHand = hand;
+    state.capture.expectedHand = state.session.hand;
+    state.capture.setMission(state.session.mission, state.session.baseline);
     const pref = facing || (matchMedia('(pointer: coarse)').matches ? 'environment' : 'user');
     const info = await state.capture.start(pref);
+    state.usedCamera = true;
     $('#video').classList.add('live');
     $('#vfIdle').hidden = true;
     btn.hidden = true;
     $('#shutterBtn').hidden = false;
     $('#flipBtn').hidden = info.devices < 2;
-    $('#capStatus').textContent = info.facing === 'user'
-      ? '画面に向けて手のひらを見せてください。'
+    $('#capStatus').textContent = state.session.mission ? ''
+      : info.facing === 'user' ? '画面に向けて手のひらを見せてください。'
       : 'もう一方の手でスマートフォンを持ち、手のひらを上から写してください。';
   } catch (e) {
     btn.disabled = false; btn.textContent = 'カメラをひらく';
@@ -233,63 +262,134 @@ async function openCamera(facing) {
 
 async function useFile(file) {
   if (!file) return;
-  const hand = handOf(STEPS[state.step].which);
+  const ses = state.session;
   $('#capStatus').textContent = '写真を読みとっています…';
   try {
     const model = await ensureModel();
     state.capture?.stop();
-    const out = await analyzeImageFile(file, model, hand);
-    toReview(out);
+    const out = await analyzeImageFile(file, model, ses.hand, { mission: ses.mission, baseline: ses.baseline });
+    handleShot(out);
   } catch (e) {
     $('#capStatus').textContent = e.message || '写真を読みとれませんでした';
   }
 }
 
+/** 1枚撮るごとに：全部の写真から線を選び直し、見つかった線・次の撮影条件を決める */
+function handleShot(out) {
+  const ses = state.session;
+  const before = ses.merged ? missingLines(ses.merged.features) : LINE_KEYS;
+  const mission = ses.mission;
+  if (!mission) {
+    ses.shots = [{ det: out.det, photo: out.photo, quality: out.quality, warnings: out.warnings || [], label: '1枚目' }];
+    ses.baseline = { ratio: out.quality?.ratio || out.metrics?.ratio || 0.8 };
+  } else {
+    ses.tried.add(mission.key);
+    ses.shots.push({ det: out.det, photo: out.photo, quality: out.quality, warnings: out.warnings || [], label: mission.short, mission });
+  }
+  const merged = mergeShots(ses.shots.map((s) => ({ det: s.det })));
+  // 保存する形（文字列）に一度通して、鑑定と同じ値で確認する
+  const code = encodeHand(merged);
+  ses.merged = merged;
+  ses.code = code;
+  ses.decoded = decodeHand(code);
+  const after = missingLines(ses.decoded.features);
+  ses.found = mission ? before.filter((k) => !after.includes(k)) : [];
+  ses.lastMission = mission;
+  ses.mission = null;
+  state.capture?.setMission(null, ses.baseline);
+  toReview();
+}
+
 // ---------- 撮影の確認 ----------
-function toReview(out) {
-  const which = STEPS[state.step].which;
-  const hand = handOf(which);
-  const code = encodeHand(out.det);
-  const decoded = decodeHand(code);
-  state.pending = { which, hand, code, decoded, photo: out.photo, quality: out.quality, warnings: out.warnings || [] };
+const PRIMARY_LINES = ['heart_line', 'head_line', 'life_line'];
+
+function toReview() {
+  const ses = state.session;
+  const { which, hand, decoded } = ses;
   state.view = 'photo';
-  $('#revLayer').textContent = `${which === 'innate' ? '生まれ持った手' : '利き手'}（${HAND_JA[hand]}）`;
+  $('#revLayer').textContent = `${which === 'innate' ? '生まれ持った手' : '利き手'}（${HAND_JA[hand]}）・ 写真 ${ses.shots.length}枚`;
   const f = decoded.features;
-  const primary = ['heart_line', 'head_line', 'life_line'].filter((k) => f[k]?.status === 'DETECTED').length;
-  const all = LINE_KEYS.filter((k) => f[k]?.status === 'DETECTED').length;
-  let story = primary === 3
-    ? `基本の3本（感情線・頭脳線・生命線）を読みとれました。ほかに ${all - 3} 本の線が見つかっています。`
-    : primary === 2
-      ? '基本の3本のうち2本を読みとれました。このまま進んでも、撮り直しても大丈夫です。'
-      : '線をうまく読みとれませんでした。明るい場所で、手のひらを少しすぼめて撮り直すと読みやすくなります。';
+  const missing = missingLines(f);
+  const primaryMissing = missing.filter((k) => PRIMARY_LINES.includes(k));
+  const extra = ses.shots.length - 1;
+  const next = nextMission(missing, ses.tried, extra);
+  ses.next = next;
+  const names = (keys) => keys.map((k) => LINE_LABELS[k]).join('・');
+  let story = '';
+  if (ses.lastMission) {
+    story = ses.found.length
+      ? `<em>${names(ses.found)}</em>が見つかりました。`
+      : `「${esc(ses.lastMission.short)}」では${esc(ses.lastMission.lines)}を確かめられませんでした。`;
+    story += '<br>';
+  }
+  if (!missing.length) story += '6本の線をすべて読みとれました。';
+  else if (!primaryMissing.length) story += `基本の3本を読みとれました。${names(missing)}はまだ見つかっていません。`;
+  else story += `${names(primaryMissing)}がまだ見つかっていません。`;
+  if (missing.length && next) {
+    story += `<br>次は撮影の条件を変えて探します ― <em>${esc(next.short)}</em>（${esc(next.lines)}）。`;
+    if (!primaryMissing.length) story += '<br><small>運命線・太陽線・水星線は、もともと薄い・ない人も多い線です。探さずに進んでも大丈夫です。</small>';
+  } else if (missing.length) {
+    story += `<br>撮影の条件を変えて試しても見つからなかった線は、<em>この手にははっきり表れていない線</em>として鑑定します。`;
+  }
   if (decoded.paths.transverse) story += '<br>感情線と頭脳線がつながった<em>ますかけ線</em>の候補があります。';
-  if (state.pending.warnings.length) story += `<br><small>${state.pending.warnings.map(esc).join('／')}</small>`;
+  const warnings = ses.shots[ses.shots.length - 1].warnings;
+  if (warnings.length) story += `<br><small>${warnings.map(esc).join('／')}</small>`;
   $('#revStory').innerHTML = story;
+  const src = ses.merged.sources || {};
   $('#revLines').innerHTML = [...LINE_KEYS, 'transverse'].filter((k) => k !== 'transverse' || decoded.paths.transverse).map((k) => {
     const on = Boolean(decoded.paths[k]);
-    const conf = on && f[k] ? `${Math.round((f[k].confidence ?? 0.5) * 100)}%` : on ? '' : '見つからず';
-    return `<li class="${on ? '' : 'off'}" style="--c:${LINE_COLORS[k]}"><i></i>${LINE_LABELS[k]}<small>${conf}</small></li>`;
+    const from = on && ses.shots.length > 1 && src[k] != null ? `・${ses.shots[src[k]].label}` : '';
+    const conf = on && f[k] ? `${Math.round((f[k].confidence ?? 0.5) * 100)}%${from}` : on ? '' : '見つからず';
+    return `<li class="${on ? '' : 'off'} ${ses.found?.includes(k) ? 'new' : ''}" style="--c:${LINE_COLORS[k]}"><i></i>${LINE_LABELS[k]}<small>${conf}</small></li>`;
   }).join('');
-  const q = out.quality || {};
-  $('#revMeta').textContent = `鮮明さ ${q.sharpness ?? '-'} ・ 重ねた写真 ${q.frames ?? 1}枚 ・ ％は線の確からしさ`;
-  $('#acceptBtn').textContent = primary >= 2 ? 'この手で進む' : 'このまま進む';
+  const q = ses.shots[0].quality || {};
+  $('#revMeta').textContent = `鮮明さ ${q.sharpness ?? '-'} ・ ％は線の確からしさ${extra ? ` ・ 追加撮影 ${extra}回` : ''}`;
+  const search = $('#searchBtn');
+  search.hidden = !(missing.length && next);
+  search.textContent = primaryMissing.length ? `見つからない線を探す（${next?.short || ''}）` : `補助線も探す（${next?.short || ''}）`;
+  search.className = `btn ${primaryMissing.length ? 'btn-primary' : 'btn-ghost'}`;
+  $('#acceptBtn').className = `btn ${primaryMissing.length && next ? 'btn-ghost' : 'btn-primary'}`;
+  $('#acceptBtn').textContent = primaryMissing.length && next ? 'このまま進む' : 'この手で進む';
+  $('#retakeBtn').textContent = ses.lastMission ? 'いまの追加撮影をやり直す' : '撮り直す';
   drawReview();
-  Sound.chord([0, 2, 4]);
+  Sound.chord(ses.found?.length ? [0, 2, 4, 7] : [0, 2, 4]);
   show('review');
 }
 
 function drawReview() {
-  const p = state.pending;
-  if (!p) return;
-  drawPalm($('#revCanvas'), p.decoded.paths, p.decoded.branches, { hand: p.hand, photo: state.view === 'photo' ? p.photo : null, scale: 1 });
+  const ses = state.session;
+  if (!ses?.decoded) return;
+  drawPalm($('#revCanvas'), ses.decoded.paths, ses.decoded.branches, { hand: ses.hand, photo: state.view === 'photo' ? ses.shots[0].photo : null, scale: 1 });
   document.querySelectorAll('#revToggle button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === state.view)));
 }
 
+function startMission() {
+  const ses = state.session;
+  if (!ses.next) return;
+  ses.mission = ses.next;
+  Sound.play(3, 0.5);
+  renderCaptureScreen();
+}
+
+function retake() {
+  const ses = state.session;
+  if (!ses.lastMission) return renderCapture(ses.which);
+  // 直前の追加撮影を取り消して、同じ条件でもう一度
+  ses.shots.pop();
+  ses.tried.delete(ses.lastMission.key);
+  ses.merged = mergeShots(ses.shots.map((s) => ({ det: s.det })));
+  ses.code = encodeHand(ses.merged);
+  ses.decoded = decodeHand(ses.code);
+  ses.mission = ses.lastMission;
+  ses.lastMission = null;
+  renderCaptureScreen();
+}
+
 function acceptHand() {
-  const p = state.pending;
-  state.hands[p.which] = { code: p.code, decoded: p.decoded, photo: p.photo, hand: p.hand };
-  if (p.which === 'acquired') state.skipped = false;
-  state.pending = null;
+  const ses = state.session;
+  state.hands[ses.which] = { code: ses.code, decoded: ses.decoded, photo: ses.shots[0].photo, hand: ses.hand, shots: ses.shots.length };
+  if (ses.which === 'acquired') state.skipped = false;
+  state.session = null;
   Sound.play(5, 0.7);
   next();
 }
@@ -704,7 +804,7 @@ function drawResultHand() {
 function restart() {
   state.stopHero?.(); state.stopHero = null;
   if (state.restored && !state.own) state.profile = { name: '', dominant: null, theme: null, birthday: '' };
-  Object.assign(state, { step: -1, hands: { innate: null, acquired: null }, skipped: false, answers: {}, qviews: {}, pending: null, result: null, restored: false, hash: '' });
+  Object.assign(state, { step: -1, hands: { innate: null, acquired: null }, skipped: false, answers: {}, qviews: {}, session: null, result: null, restored: false, hash: '' });
   history.replaceState(null, '', location.pathname + location.search);
   updateRecordsLink();
   show('intro');
@@ -797,13 +897,17 @@ function init() {
   $('#nativeCam').addEventListener('change', (e) => { useFile(e.target.files[0]); e.target.value = ''; });
   $('#skipHand').addEventListener('click', () => {
     state.capture?.stop();
+    // 追加撮影の途中なら、見つかった線で確認画面へもどる
+    if (state.session?.mission) { state.session.mission = null; state.capture?.setMission(null, state.session.baseline); toReview(); return; }
     state.hands.acquired = null;
     state.skipped = true;
+    state.session = null;
     next();
   });
   // 確認
   $('#revToggle').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { state.view = b.dataset.view; drawReview(); }));
-  $('#retakeBtn').addEventListener('click', () => renderCapture(state.pending?.which || STEPS[state.step].which));
+  $('#retakeBtn').addEventListener('click', retake);
+  $('#searchBtn').addEventListener('click', startMission);
   $('#acceptBtn').addEventListener('click', acceptHand);
 
   $('#logoBtn').addEventListener('click', () => {

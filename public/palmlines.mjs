@@ -83,23 +83,39 @@ export function warpPalm(image, frame) {
   const { data, width, height } = image;
   const n = S * S;
   const r = new Float32Array(n), g = new Float32Array(n), b = new Float32Array(n), inside = new Uint8Array(n);
+  // 近づけて撮るほど、正規化画像の1画素に元画像の多くの画素が入る。
+  // 1点だけ拾うとしわがちらつくので、k×k 点の平均をとる（クローズアップの解像度を活かす）
+  const k = Math.max(1, Math.min(4, Math.round(Math.max(frame.palmWidth, frame.palmHeight) / PX)));
+  const offs = Array.from({ length: k }, (_, a) => ((a + 0.5) / k - 0.5) / PX);
+  const sample = (px, py, out) => {
+    const ix = Math.floor(px), iy = Math.floor(py), fx = px - ix, fy = py - iy;
+    const o00 = (iy * width + ix) * 4, o10 = o00 + 4, o01 = o00 + width * 4, o11 = o01 + 4;
+    const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+    out[0] += data[o00] * w00 + data[o10] * w10 + data[o01] * w01 + data[o11] * w11;
+    out[1] += data[o00 + 1] * w00 + data[o10 + 1] * w10 + data[o01 + 1] * w01 + data[o11 + 1] * w11;
+    out[2] += data[o00 + 2] * w00 + data[o10 + 2] * w10 + data[o01 + 2] * w01 + data[o11 + 2] * w11;
+  };
+  const acc = [0, 0, 0];
   for (let y = 0; y < S; y++) {
     for (let x = 0; x < S; x++) {
       const [u, v] = fromPx(x, y);
-      const [px, py] = frame.map(u, v);
+      const [cx, cy] = frame.map(u, v);
       const i = y * S + x;
-      if (px < 0 || py < 0 || px > width - 1.001 || py > height - 1.001) continue;
+      if (cx < 0 || cy < 0 || cx > width - 1.001 || cy > height - 1.001) continue;
       inside[i] = 1;
-      const ix = Math.floor(px), iy = Math.floor(py), fx = px - ix, fy = py - iy;
-      const o00 = (iy * width + ix) * 4, o10 = o00 + 4, o01 = o00 + width * 4, o11 = o01 + 4;
-      const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
-      r[i] = data[o00] * w00 + data[o10] * w10 + data[o01] * w01 + data[o11] * w11;
-      g[i] = data[o00 + 1] * w00 + data[o10 + 1] * w10 + data[o01 + 1] * w01 + data[o11 + 1] * w11;
-      b[i] = data[o00 + 2] * w00 + data[o10 + 2] * w10 + data[o01 + 2] * w01 + data[o11 + 2] * w11;
+      acc[0] = acc[1] = acc[2] = 0;
+      let c = 0;
+      for (const du of offs) for (const dv of offs) {
+        const [px, py] = k === 1 ? [cx, cy] : frame.map(u + du, v + dv);
+        if (px < 0 || py < 0 || px > width - 1.001 || py > height - 1.001) continue;
+        sample(px, py, acc); c++;
+      }
+      r[i] = acc[0] / c; g[i] = acc[1] / c; b[i] = acc[2] / c;
     }
   }
   return { r, g, b, inside };
 }
+
 
 // ---------- 2. 肌マスク ----------
 // 掌の輪郭の目安（正規化座標）。指の付け根のしわと手首のしわは含めない

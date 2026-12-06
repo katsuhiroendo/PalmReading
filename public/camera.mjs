@@ -9,8 +9,8 @@ const HOLD_MS = 750;
 const BURST = 5, BURST_GAP = 110, KEEP = 3;
 
 /** 複数枚の検査結果から鮮明な写真を選んで、線を判定する */
-export function analyzeFrames(frames) {
-  const usable = frames.filter((f) => f.ridge && f.checks.hand && f.checks.size && f.checks.angle && f.checks.light)
+export function analyzeFrames(frames, { force = false } = {}) {
+  const usable = frames.filter((f) => f.ridge && f.checks.hand && (force || (f.checks.size && f.checks.angle && f.checks.light)))
     .sort((a, b) => b.sharpness - a.sharpness);
   if (!usable.length) return null;
   const best = usable[0].sharpness;
@@ -20,24 +20,30 @@ export function analyzeFrames(frames) {
   return {
     det, frames: picked.length, best: picked[0],
     photo: palmCanvas(picked[0].palm),
-    quality: { sharpness: Math.round(best), brightness: picked[0].quality.brightness, frames: picked.length },
+    quality: { sharpness: Math.round(best), brightness: picked[0].quality.brightness, frames: picked.length, ratio: picked[0].quality.ratio },
+    metrics: picked[0].metrics,
   };
 }
 
-export async function analyzeImageFile(file, model, expectedHand) {
+export async function analyzeImageFile(file, model, expectedHand, { mission = null, baseline = null } = {}) {
   if (file.size > 30 * 1024 * 1024) throw new Error('30MB 以下の画像を選んでください');
   const url = URL.createObjectURL(file);
   try {
     const img = new Image(); img.src = url;
     try { await img.decode(); } catch { throw new Error('画像を開けませんでした。JPEG・PNG・WebP などの画像を選んでください'); }
     const canvas = snapshot(img, img.naturalWidth, img.naturalHeight, 1600);
-    const r = inspect(canvas, model, expectedHand, { full: true });
+    const r = inspect(canvas, model, expectedHand, { full: true, mission, baseline });
     if (!r.landmarks) throw new Error('手のひらが見つかりませんでした。指先から手首まで写った写真を選んでください');
     if (!r.checks.hand) throw new Error(r.message);
-    if (!r.checks.size || !r.checks.angle) throw new Error(r.message);
-    const out = analyzeFrames([r]);
+    // 1枚目は大きさ・角度がそろっている写真だけ。追加撮影の写真は、条件がそろわなくても読みとって注意を添える
+    if (!mission && (!r.checks.size || !r.checks.angle)) throw new Error(r.message);
+    const out = analyzeFrames([r], { force: Boolean(mission) });
     if (!out) throw new Error(r.message);
-    out.warnings = [!r.checks.light && '明るさが足りないか、光が強すぎます', !r.checks.focus && 'ピントが少し甘いようです'].filter(Boolean);
+    out.warnings = [
+      mission && !(r.checks.size && r.checks.angle && r.checks.light) && `「${mission.short}」の条件がそろっていない写真です（${r.message}）`,
+      !mission && !r.checks.light && '明るさが足りないか、光が強すぎます',
+      !r.checks.focus && 'ピントが少し甘いようです',
+    ].filter(Boolean);
     return out;
   } finally {
     URL.revokeObjectURL(url);
@@ -51,7 +57,7 @@ export async function analyzeImageFile(file, model, expectedHand) {
 export function createCapture(opts) {
   const { video, overlay, model } = opts;
   let stream = null, timer = null, holdSince = 0, anchor = null, busy = false, facing = 'user', devices = 0;
-  const state = { expectedHand: opts.expectedHand };
+  const state = { expectedHand: opts.expectedHand, mission: null, baseline: null };
 
   async function start(preferFacing) {
     stop();
@@ -105,6 +111,17 @@ export function createCapture(opts) {
     ctx.clearRect(0, 0, W, H);
     const s = W / (r?.canvas?.width || W);
     if (r?.frame) {
+      // 追加撮影：大きく写す部位を枠で示す
+      if (state.mission?.region) {
+        const [u0, v0, u1, v1] = state.mission.region;
+        ctx.save();
+        ctx.beginPath();
+        [[u0, v0], [u1, v0], [u1, v1], [u0, v1]].forEach(([u, v], i) => { const [x, y] = r.frame.map(u, v); i ? ctx.lineTo(x * s, y * s) : ctx.moveTo(x * s, y * s); });
+        ctx.closePath();
+        ctx.lineWidth = Math.max(2, W / 320); ctx.setLineDash([8, 8]);
+        ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.stroke();
+        ctx.restore();
+      }
       // 掌の輪郭（正規化座標の外周）を重ねる
       const ring = [[0.02, 0.0], [0.5, -0.02], [0.92, 0.08], [1.02, 0.4], [0.92, 0.88], [0.6, 1.0], [0.3, 1.0], [0.06, 0.8], [-0.06, 0.45]];
       ctx.beginPath();
@@ -128,7 +145,7 @@ export function createCapture(opts) {
     if (busy || !stream?.active || video.readyState < 2 || document.hidden) return;
     let r;
     try {
-      r = inspect(snapshot(video, video.videoWidth, video.videoHeight, 720), model, state.expectedHand);
+      r = inspect(snapshot(video, video.videoWidth, video.videoHeight, 720), model, state.expectedHand, { mission: state.mission, baseline: state.baseline });
     } catch (e) { return; }
     const now = performance.now();
     // 静止の判定：手首と中指の付け根がほとんど動いていない
@@ -152,12 +169,14 @@ export function createCapture(opts) {
     try {
       const frames = [];
       for (let i = 0; i < BURST; i++) {
-        const c = snapshot(video, video.videoWidth, video.videoHeight, 1600);
+        const c = snapshot(video, video.videoWidth, video.videoHeight, state.mission?.strategy === 'closeup' ? 2048 : 1600);
         if (i === 0) opts.onShutter?.();
-        try { frames.push(inspect(c, model, state.expectedHand, { full: true })); } catch { /* skip */ }
+        try { frames.push(inspect(c, model, state.expectedHand, { full: true, mission: state.mission, baseline: state.baseline })); } catch { /* skip */ }
         if (i < BURST - 1) await new Promise((res) => setTimeout(res, BURST_GAP));
       }
-      const out = analyzeFrames(frames);
+      // 追加撮影を手動で撮ったときは、条件がそろっていなくても読みとる（見つかれば儲けもの）
+      const out = analyzeFrames(frames, { force: manual && Boolean(state.mission) });
+      if (out && manual && state.mission && !frames.some((f) => f.ok)) out.warnings = [`「${state.mission.short}」の条件がそろう前に撮影しました`];
       if (!out) {
         const msg = frames.find((f) => f.message)?.message || '手のひらを確かめられませんでした';
         opts.onStatus?.({ checks: frames[0]?.checks, message: msg, hold: 0, retry: true });
@@ -177,6 +196,8 @@ export function createCapture(opts) {
   return {
     start, stop, shoot: () => shoot(true),
     set expectedHand(h) { state.expectedHand = h; },
+    /** 追加撮影の条件（null で通常の撮影）と、1枚目の手の形 */
+    setMission(mission, baseline) { state.mission = mission; state.baseline = baseline; holdSince = 0; },
     get facing() { return facing; },
     get devices() { return devices; },
     get active() { return Boolean(stream?.active); },

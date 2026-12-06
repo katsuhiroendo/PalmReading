@@ -607,3 +607,8 @@ main { position: relative; z-index: 1; }
 .sources a { color: var(--ink-soft); }
 .paint .scene-head { flex-wrap: wrap; }
 .paint .scene-layer { white-space: nowrap; }
+.review-actions { flex-wrap: wrap; }
+.review-actions .link-btn { flex-basis: 100%; margin-top: 4px; }
+.line-chips li.new { border-color: var(--gold); background: #fff; box-shadow: 0 0 0 3px rgba(194, 162, 107, .18); animation: chipIn .8s var(--ease); }
+@keyframes chipIn { from { transform: scale(.92); opacity: .4; } to { transform: none; opacity: 1; } }
+.tips { counter-reset: none; }

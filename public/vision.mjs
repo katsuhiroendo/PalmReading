@@ -1,5 +1,20 @@
 // てのひら日和 ― 手の検出（MediaPipe）と、掌画像の切り出し・撮影品質の判定
-import { palmFrame, warpPalm, luminanceOf, skinMask, ridgeMap, sharpnessOf, exposureOf } from './palmlines.mjs';
+import { palmFrame, warpPalm, luminanceOf, skinMask, ridgeMap, sharpnessOf, exposureOf, S } from './palmlines.mjs';
+import { captureChecks } from './missions.mjs';
+
+/** 掌の明るさの傾き：親指側→小指側（gradU）、指の付け根→手首（gradV）。平均に対する比 */
+function lightGradient(lum, mask) {
+  const sum = [0, 0, 0, 0], cnt = [0, 0, 0, 0];
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const i = y * S + x;
+    if (!mask[i]) continue;
+    const side = x < S / 2 ? 0 : 1, half = y < S / 2 ? 2 : 3;
+    sum[side] += lum[i]; cnt[side]++; sum[half] += lum[i]; cnt[half]++;
+  }
+  const m = (k) => (cnt[k] ? sum[k] / cnt[k] : 0);
+  const all = (sum[0] + sum[1]) / Math.max(1, cnt[0] + cnt[1]) || 1;
+  return { gradU: (m(1) - m(0)) / all, gradV: (m(3) - m(2)) / all };
+}
 
 let pendingModel;
 /** MediaPipe Hand Landmarker を読み込む（public/model に置いたファイルを使う） */
@@ -42,7 +57,7 @@ const THRESHOLDS = {
  * 返り値: { ok, checks:{hand,size,angle,light,focus}, message, frame, landmarks, canvas, palm? }
  * full=true のときは掌画像と稜線マップまで計算する
  */
-export function inspect(canvas, model, expectedHand, { full = false } = {}) {
+export function inspect(canvas, model, expectedHand, { full = false, mission = null, baseline = null } = {}) {
   const result = model.detect(canvas);
   const checks = { hand: false, size: false, angle: false, light: false, focus: false };
   const out = { ok: false, checks, canvas };
@@ -66,11 +81,9 @@ export function inspect(canvas, model, expectedHand, { full = false } = {}) {
     const [x, y] = frame.map(u, v);
     return x < 0 || y < 0 || x > W || y > H;
   });
-  checks.size = fill >= THRESHOLDS.palmFill && insideFrame && !edgeTooClose;
-  // 角度：手首が下、中指が上（±35°）、掌がカメラに正対
+  // 角度：手首が下、中指が上、掌がカメラに正対
   const tilt = Math.atan2(landmarks[9].x * W - landmarks[0].x * W, landmarks[0].y * H - landmarks[9].y * H) * 180 / Math.PI;
   const ratio = frame.palmWidth / frame.palmHeight;
-  checks.angle = Math.abs(tilt) <= 35 && frame.residual <= THRESHOLDS.residual && ratio > 0.62;
   out.tilt = tilt; out.fill = fill;
 
   // 明るさ・ピントは掌の部分だけで測る
@@ -80,16 +93,22 @@ export function inspect(canvas, model, expectedHand, { full = false } = {}) {
   const mask = skinMask(palm);
   const exp = exposureOf(lum, mask);
   const sharp = sharpnessOf(lum, mask);
-  checks.light = exp.area > 0.18 && exp.mean >= THRESHOLDS.brightLow && exp.mean <= THRESHOLDS.brightHigh && exp.clipped <= THRESHOLDS.clipped;
-  // 掌が小さく写っていると拡大でぼやけるので、ピントの判定にも大きさが効く
+  const { gradU, gradV } = lightGradient(lum, mask);
+  // 追加撮影で大きく写す部位の、画像上の範囲
+  let regionBox = [0, 0, W, H];
+  if (mission?.keep || mission?.region) {
+    const [u0, v0, u1, v1] = mission.keep || mission.region;
+    const pts = [[u0, v0], [u1, v0], [u0, v1], [u1, v1]].map(([u, v]) => frame.map(u, v));
+    regionBox = [Math.min(...pts.map((q) => q[0])), Math.min(...pts.map((q) => q[1])), Math.max(...pts.map((q) => q[0])), Math.max(...pts.map((q) => q[1]))];
+  }
+  const metrics = { W, H, fill, insideFrame, edgeTooClose, tilt, residual: frame.residual, ratio, regionBox, gradU, gradV, exposure: exp };
+  const cc = captureChecks(metrics, mission, baseline);
+  checks.size = cc.size; checks.angle = cc.angle; checks.light = cc.light;
   checks.focus = sharp >= THRESHOLDS.sharp;
-  out.quality = { brightness: Math.round(exp.mean), clipped: exp.clipped, sharpness: sharp, skin: exp.area, fill, residual: frame.residual };
+  out.metrics = { ...metrics, cover: cc.cover, tiltAmount: cc.tiltAmount, gradient: cc.gradient };
+  out.quality = { brightness: Math.round(exp.mean), clipped: exp.clipped, sharpness: sharp, skin: exp.area, fill, residual: frame.residual, ratio };
   out.message = !checks.hand ? `${expectedHand === 'RIGHT' ? '右手' : '左手'}の手のひらをカメラに向けてください`
-    : !checks.size ? (fill < THRESHOLDS.palmFill ? 'もう少し手を近づけてください' : '手首と指の付け根まで画面に入れてください')
-    : !checks.angle ? (Math.abs(tilt) > 35 ? '指先を上に向けてください' : '手のひらをまっすぐカメラに向け、指を軽く開いてください')
-    : !checks.light ? (exp.area <= 0.18 ? '手のひらが見えるよう、明るい場所で撮影してください' : exp.mean < THRESHOLDS.brightLow ? 'もう少し明るい場所へ' : '光が強すぎます。窓から少し離れてください')
-    : !checks.focus ? 'ピントを合わせています。手を止めてください'
-    : 'そのまま動かさないでください';
+    : cc.message ?? (!checks.focus ? 'ピントを合わせています。手を止めてください' : 'そのまま動かさないでください');
   out.ok = Object.values(checks).every(Boolean);
   if (full) {
     out.palm = { lum, mask, rgb: palm };

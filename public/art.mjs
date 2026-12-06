@@ -183,7 +183,7 @@ function feathered(photo) {
 }
 
 export function drawPalm(canvas, paths, branches = {}, opts = {}) {
-  const { hand = 'LEFT', progress = 1, tint = '#F6E3DA', photo = null, scale = 1 } = opts;
+  const { hand = 'LEFT', progress = 1, tint = '#F6E3DA', photo = null, scale = 1, region = null } = opts;
   canvas.width = BOX.w * scale; canvas.height = BOX.h * scale;
   const ctx = canvas.getContext('2d');
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
@@ -235,6 +235,15 @@ export function drawPalm(canvas, paths, branches = {}, opts = {}) {
   ctx.globalAlpha = 1;
   ctx.restore();
   ctx.strokeStyle = 'rgba(107,90,82,.55)'; ctx.lineWidth = 2.2; ctx.stroke(outline);
+  // 追加撮影で大きく写す部位
+  if (region) {
+    const [x0, y0] = BOX.map(region[0], region[1]), [x1, y1] = BOX.map(region[2], region[3]);
+    ctx.save();
+    ctx.setLineDash([10, 8]); ctx.lineWidth = 3; ctx.strokeStyle = '#C2A26B'; ctx.fillStyle = 'rgba(194,162,107,.14)';
+    ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x0, y0, x1 - x0, y1 - y0, 18) : ctx.rect(x0, y0, x1 - x0, y1 - y0);
+    ctx.fill(); ctx.stroke();
+    ctx.restore();
+  }
   ctx.restore();
 }
 
