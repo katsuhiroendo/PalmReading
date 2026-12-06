@@ -1242,14 +1242,18 @@ function init() {
     try { localStorage.setItem('tenohira:sound', Sound.enabled ? 'on' : 'off'); } catch { /* noop */ }
     if (Sound.enabled) { Sound.ensure(); Music.start(); } else Music.stop();
   });
-  // QRコードから直接結果を開いた場合など：最初の操作でBGMを始める（自動再生の制限のため）
+  // ポータル（こころの小部屋）から来たときは、BGMを途切れさせないよう、ひらいた瞬間に鳴らしてみる
+  // （同じサイト内の移動ならブラウザが許すことがある。許されなければ下の「最初の操作」で始まる）
+  if (Sound.enabled && /\/Portal\//.test(document.referrer)) begin();
+  // 最初の操作でBGMを始める（自動再生の制限のため）。トップ画面のタップやキー操作でも始める
   const firstTouch = (e) => {
     if (e.target.closest?.('#soundBtn, #startBtn')) return;
-    if ($('#screen-intro').hasAttribute('data-active')) return;
     if (!Music.playing && Sound.enabled) begin();
     window.removeEventListener('pointerdown', firstTouch);
+    window.removeEventListener('keydown', firstTouch);
   };
   window.addEventListener('pointerdown', firstTouch);
+  window.addEventListener('keydown', firstTouch);
   $('#closeModal').addEventListener('click', () => { $('#saveModal').hidden = true; });
   $('#saveModal').addEventListener('click', (e) => { if (e.target.id === 'saveModal') $('#saveModal').hidden = true; });
 
