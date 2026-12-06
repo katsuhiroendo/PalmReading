@@ -1,5 +1,6 @@
 // てのひら日和 ― 鑑定エンジン
 // 手相の測定値 → 3つの軸（ぬくもり・躍動・思考の芯）→ 適応型の問い（期待情報利得）→ 鑑定結果
+import { specialMarks, moundReadings } from './insights.mjs';
 import { ARCHETYPES, FUTURES, LOVES, POOLS, WA_COLORS, ITEMS, ACTIONS, DAYS, THEMES } from './data.mjs';
 import { lineReading, topicReadings, overallReading, lineNames, secondaryLineNames } from './reading.mjs';
 
@@ -233,11 +234,12 @@ export function diagnose(input, knowledge) {
     return { slot, question: ans[slot].question.title, answer: ans[slot].option.label, top: sel.top.map((t) => t.label) };
   });
 
-  const special = (now.special_marks?.transverse_crease === 'CANDIDATE' || innate.special_marks?.transverse_crease === 'CANDIDATE')
-    ? 'ますかけ線の候補が見つかりました。感情線と頭脳線が一本になって掌を横切る珍しい手で、伝統的には粘り強さと一つのことをやり抜く強運の象徴とされます。' : null;
+  // 特別なしるし（ますかけ線・神秘十字線）は、どちらかの手にあれば挙げる
+  const marks = [...specialMarks(now), ...specialMarks(innate)].filter((m, k, all) => all.findIndex((x) => x.key === m.key) === k);
+  const mounds = moundReadings(now);
 
   return {
-    archetype, future, love, traits, topTrait, fortunes, lucky, lines, topics, overall, comparison, change, path, special,
+    archetype, future, love, traits, topTrait, fortunes, lucky, lines, topics, overall, comparison, change, path, marks, mounds,
     axes: { innate: ai, acquired: aa, core }, theme,
   };
 }

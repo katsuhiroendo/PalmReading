@@ -1259,6 +1259,9 @@ export function detectLines(map) {
 
   const head = paths.head_line, life = paths.life_line;
   features.special_marks = { transverse_crease: transverse ? 'CANDIDATE' : paths.head_line && paths.heart_line ? 'SEPARATE' : 'UNRESOLVED' };
+  const cross = findMysticCross(map, paths);
+  features.special_marks.mystic_cross = cross ? 'CANDIDATE' : paths.head_line && paths.heart_line ? 'NONE' : 'UNRESOLVED';
+  if (cross) features.special_marks.cross_arms = cross.arms;
   if (head && life) {
     features.head_line.start_gap_norm = round(Math.hypot(head[0][0] - life[0][0], head[0][1] - life[0][1]));
     const prefix = head.slice(0, Math.ceil(head.length / 3));
@@ -1269,6 +1272,90 @@ export function detectLines(map) {
     features.head_line.start_overlap_distance = round(d);
   }
   return { paths, branches, features };
+}
+
+/**
+ * 神秘十字線：感情線と頭脳線のあいだ（掌の中央）にある小さな十字。運命線に短い横線が交わる形も含める。
+ * 候補の中心ごとに、横向き（±30度）と縦向き（60〜120度）の短い腕を引き、どちらの腕も中心の両側へしわが続き、
+ * 地肌のきめより十分に濃いときだけ十字とみなす。主要線（感情線・頭脳線・生命線）の上は使わない。
+ * 返り値: { center:[u,v], arms:[[[u,v],[u,v]], [[u,v],[u,v]]], score } または null
+ */
+export function findMysticCross(map, paths) {
+  const heart = paths.heart_line, head = paths.head_line;
+  if (!heart || !head) return null;
+  const vAt = (path, u) => path.reduce((a, b) => (Math.abs(b[0] - u) < Math.abs(a[0] - u) ? b : a))[1];
+  const uRange = (path) => [Math.min(...path.map((p) => p[0])), Math.max(...path.map((p) => p[0]))];
+  const [h0, h1] = uRange(heart), [d0, d1] = uRange(head);
+  const uMin = Math.max(0.2, h0, d0), uMax = Math.min(0.66, h1, d1);
+  if (uMax <= uMin) return null;
+  const block = maskAlong([heart, head, ...(paths.life_line ? [paths.life_line] : [])], 4);
+  const bg = backgroundContrast(map);
+  const L = Math.round(0.035 * PX);
+  const at = (x, y) => {
+    let best = 0, bi = -1, blocked = false;
+    for (let oy = -1; oy <= 1; oy++) for (let ox = -1; ox <= 1; ox++) {
+      const xx = Math.round(x + ox), yy = Math.round(y + oy);
+      if (xx < 0 || yy < 0 || xx >= S || yy >= S) return { c: 0, blocked: true };
+      const i = yy * S + xx;
+      if (!map.mask[i]) return { c: 0, blocked: true };
+      if (ox === 0 && oy === 0) blocked = !!block[i];
+      if (map.contrast[i] > best) { best = map.contrast[i]; bi = i; }
+    }
+    return { c: best / bg, i: bi, blocked };
+  };
+  const arm = (x, y, deg) => {
+    const a = (deg * Math.PI) / 180, cx = Math.cos(a), cy = Math.sin(a);
+    const vals = [], half = [0, 0], hits = [0, 0];
+    let blocked = 0;
+    for (let k = -L; k <= L; k++) {
+      if (Math.abs(k) <= 1) continue;
+      const r = at(x + k * cx, y + k * cy);
+      if (r.blocked) blocked++;
+      // しわの向きが腕の向きにそろっているところだけを数える（太い1本の線のにじみを十字と見ないように）
+      const along = r.i >= 0 ? Math.abs(map.tx[r.i] * cx + map.ty[r.i] * cy) : 0;
+      if (along < 0.8) r.c = 0;
+      vals.push(r.c);
+      const side = k < 0 ? 0 : 1;
+      half[side]++;
+      if (r.c >= MIN_PROMINENCE * 0.6) hits[side]++;
+    }
+    vals.sort((p, q) => p - q);
+    const med = vals[Math.floor(vals.length / 2)];
+    const cover = Math.min(hits[0] / half[0], hits[1] / half[1]);
+    return { med, cover, blocked, deg };
+  };
+  const best = (x, y, from, to) => {
+    let b = null;
+    for (let d = from; d <= to; d += 10) {
+      const r = arm(x, y, d);
+      if (r.blocked > 1 || r.cover < 0.75) continue;
+      if (!b || r.med > b.med) b = r;
+    }
+    return b;
+  };
+  let top = null;
+  for (let x = Math.ceil(toPxU(uMin)); x <= toPxU(uMax); x++) {
+    const u = fromPx(x, 0)[0];
+    const vTop = vAt(heart, u) + 0.045, vBot = vAt(head, u) - 0.045;
+    for (let y = Math.ceil(toPxV(vTop)); y <= toPxV(vBot); y++) {
+      const c = at(x, y);
+      if (c.blocked || c.c < MIN_PROMINENCE * 0.8) continue;
+      const hz = best(x, y, -30, 30);
+      if (!hz) continue;
+      const vt = best(x, y, 60, 120);
+      if (!vt) continue;
+      // 2本の腕は十分に違う向き（同じしわを二度数えない）
+      if (Math.abs(((vt.deg - hz.deg) % 180 + 180) % 180 - 90) > 45) continue;
+      const score = Math.min(hz.med, vt.med);
+      if (!top || score > top.score) top = { x, y, score, hz, vt };
+    }
+  }
+  if (!top || top.score < MIN_PROMINENCE + 0.2) return null;
+  const end = (deg, k) => fromPx(top.x + k * Math.cos((deg * Math.PI) / 180), top.y + k * Math.sin((deg * Math.PI) / 180)).map(round);
+  return {
+    center: fromPx(top.x, top.y).map(round), score: round(top.score),
+    arms: [[end(top.hz.deg, -L), end(top.hz.deg, L)], [end(top.vt.deg, -L), end(top.vt.deg, L)]],
+  };
 }
 
 /** 掌の地肌のしわの強さ（絶対値）の中央値。線の「際立ち」を測る物差し */

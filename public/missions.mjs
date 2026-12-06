@@ -217,5 +217,9 @@ export function mergeShots(shots) {
   const trans = shots.findIndex((s) => s.det.paths.transverse);
   if (trans >= 0 && !paths.heart_line && !paths.head_line) { paths.transverse = shots[trans].det.paths.transverse; sources.transverse = trans; }
   features.special_marks = { transverse_crease: paths.transverse ? 'CANDIDATE' : paths.heart_line && paths.head_line ? 'SEPARATE' : 'UNRESOLVED' };
+  // 神秘十字線は、どれか1枚に見つかればその位置を使う（いちばん濃く写った写真）
+  const crossShot = shots.filter((s) => s.det.features.special_marks?.cross_arms)[0];
+  if (crossShot && paths.heart_line && paths.head_line) Object.assign(features.special_marks, { mystic_cross: 'CANDIDATE', cross_arms: crossShot.det.features.special_marks.cross_arms });
+  else features.special_marks.mystic_cross = paths.heart_line && paths.head_line ? 'NONE' : 'UNRESOLVED';
   return { paths, branches, features, sources };
 }

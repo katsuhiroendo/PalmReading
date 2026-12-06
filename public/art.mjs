@@ -5,10 +5,10 @@ const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 export const LINE_COLORS = {
   life_line: '#B5657A', head_line: '#A8843F', heart_line: '#7E6FA8', transverse: '#8E5FA0',
-  fate_line: '#4F8A74', sun_line: '#D0864A', mercury_line: '#4F7FA8',
+  fate_line: '#4F8A74', sun_line: '#D0864A', mercury_line: '#4F7FA8', mystic_cross: '#C0577A',
 };
 export const LINE_LABELS = {
-  heart_line: '感情線', head_line: '頭脳線', life_line: '生命線', fate_line: '運命線', sun_line: '太陽線', mercury_line: '水星線', transverse: 'ますかけ線',
+  heart_line: '感情線', head_line: '頭脳線', life_line: '生命線', fate_line: '運命線', sun_line: '太陽線', mercury_line: '水星線', transverse: 'ますかけ線', mystic_cross: '神秘十字線',
 };
 
 function hexA(hex, a) {
@@ -241,7 +241,7 @@ function feathered(photo) {
 }
 
 export function drawPalm(canvas, paths, branches = {}, opts = {}) {
-  const { hand = 'LEFT', progress = 1, tint = '#F6E3DA', photo = null, scale = 1, region = null, focus = null, handles = null } = opts;
+  const { hand = 'LEFT', progress = 1, tint = '#F6E3DA', photo = null, scale = 1, region = null, focus = null, handles = null, cross = null, marks = null } = opts;
   canvas.width = BOX.w * scale; canvas.height = BOX.h * scale;
   const ctx = canvas.getContext('2d');
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
@@ -291,6 +291,17 @@ export function drawPalm(canvas, paths, branches = {}, opts = {}) {
     draw(s.w * 2.6, '#FFFDF8', 0.75 * dim);
     draw(s.w, LINE_COLORS[s.k] || '#A8843F', 0.95 * dim);
   });
+  // 神秘十字線（2本の短い腕）
+  if (cross && progress >= 1) {
+    const dim = focus ? 0.35 : 1;
+    for (const [a, b] of cross) {
+      const p = BOX.map(...a), q = BOX.map(...b);
+      for (const [w, c, al] of [[13, '#FFFDF8', 0.8], [5.5, LINE_COLORS.mystic_cross, 0.95]]) {
+        ctx.globalAlpha = al * dim; ctx.strokeStyle = c; ctx.lineWidth = w;
+        ctx.beginPath(); ctx.moveTo(...p); ctx.lineTo(...q); ctx.stroke();
+      }
+    }
+  }
   ctx.globalAlpha = 1;
   ctx.restore();
   ctx.strokeStyle = 'rgba(107,90,82,.55)'; ctx.lineWidth = 2.2; ctx.stroke(outline);
@@ -303,6 +314,28 @@ export function drawPalm(canvas, paths, branches = {}, opts = {}) {
     ctx.fill(); ctx.stroke();
     ctx.restore();
   }
+  ctx.restore();
+  // 流年の目盛り（年齢のしるし）。文字が左右反転しないように、反転を解いてから描く
+  if (marks?.length) {
+    ctx.save();
+    ctx.font = '600 19px "Zen Kaku Gothic New", "Hiragino Sans", sans-serif';
+    ctx.textBaseline = 'middle';
+    for (const m of marks) {
+      const [x, y] = palmPoint(m.at[0], m.at[1], hand);
+      ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2);
+      ctx.fillStyle = '#FFFDF8'; ctx.fill();
+      ctx.lineWidth = 4; ctx.strokeStyle = m.color || '#4F8A74'; ctx.stroke();
+      const w = ctx.measureText(m.label).width;
+      const left = (m.side ?? (x > BOX.w / 2 ? -1 : 1)) < 0;
+      const tx = left ? x - 16 - w : x + 16;
+      ctx.fillStyle = 'rgba(255,253,248,.88)';
+      ctx.beginPath(); ctx.roundRect ? ctx.roundRect(tx - 7, y - 15, w + 14, 30, 15) : ctx.rect(tx - 7, y - 15, w + 14, 30); ctx.fill();
+      ctx.fillStyle = '#3B302C'; ctx.fillText(m.label, tx, y + 1);
+    }
+    ctx.restore();
+  }
+  ctx.save();
+  if (hand === 'LEFT') { ctx.translate(BOX.w, 0); ctx.scale(-1, 1); }
   // 手で直すときのつまみ
   if (handles?.pts) {
     for (const [u, v] of handles.pts) {

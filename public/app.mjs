@@ -12,6 +12,7 @@ import * as QR from './qr.mjs';
 import { icon } from './icons.mjs';
 import { Ambient, Sound, Music, LINE_COLORS, LINE_LABELS, drawPalm, animatePalm, renderCard, palmPoint, palmFromCanvas, enhancedPhoto } from './art.mjs';
 import { calendarReading } from './calendar-reading.mjs';
+import { lifeTimeline, compareReadings, changeSummary, compatibility, correctionStats, correctionOf } from './insights.mjs';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -437,6 +438,7 @@ function toReview({ quiet = false } = {}) {
     story += `<br>撮影の条件を変えて試しても見つからなかった線は、<em>この手にははっきり表れていない線</em>として鑑定します。`;
   }
   if (decoded.paths.transverse) story += '<br>感情線と頭脳線がつながった<em>ますかけ線</em>の候補があります。';
+  if (decoded.features.special_marks?.cross_arms) story += '<br>感情線と頭脳線のあいだに<em>神秘十字線</em>の候補があります。';
   const warnings = ses.shots[ses.shots.length - 1].warnings;
   if (warnings.length) story += `<br><small>${warnings.map(esc).join('／')}</small>`;
   const edited = Object.keys(ses.edits || {}).filter((k) => ses.edits[k]);
@@ -489,7 +491,7 @@ function drawReview(live = null) {
   const bg = state.view === 'photo' ? photo : state.view === 'enhanced' ? enhancedPhoto(photo) : null;
   const k = ses.editing ? ses.editKey : null;
   drawPalm($('#revCanvas'), live?.paths || ses.decoded.paths, ses.decoded.branches, {
-    hand: ses.hand, photo: bg, scale: 1, focus: k,
+    hand: ses.hand, photo: bg, scale: 1, focus: k, cross: ses.decoded.features.special_marks?.cross_arms,
     handles: k ? { pts: live?.handles || editPoints(k) || [], color: LINE_COLORS[k] } : null,
   });
   document.querySelectorAll('#revToggle button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === state.view)));
@@ -515,8 +517,24 @@ function retake() {
   renderCaptureScreen();
 }
 
+const CORRECTIONS_KEY = 'tenohira:corrections';
+const readCorrections = () => { try { return JSON.parse(localStorage.getItem(CORRECTIONS_KEY) || '[]'); } catch { return []; } };
+/** 手で直した線を、写真なしで（線の5点だけ）この端末に記録する。どの線をよく直すかで、読みとりの精度を確かめるため */
+function logCorrections(ses) {
+  const edits = ses.edits || {};
+  if (!Object.keys(edits).length) return;
+  const r3 = (p) => p.map(([u, v]) => [Number(u.toFixed(3)), Number(v.toFixed(3))]);
+  const log = readCorrections();
+  for (const [k, pts] of Object.entries(edits)) {
+    const auto = ses.auto.paths[k] ? resample(ses.auto.paths[k], 5) : null;
+    log.push({ t: Date.now(), hand: ses.hand, ...correctionOf(k, auto, pts), auto: auto && r3(auto), fixed: pts && r3(pts) });
+  }
+  try { localStorage.setItem(CORRECTIONS_KEY, JSON.stringify(log.slice(-300))); } catch { /* 保存できなくても鑑定は続ける */ }
+}
+
 function acceptHand() {
   const ses = state.session;
+  logCorrections(ses);
   state.hands[ses.which] = { code: ses.code, decoded: ses.decoded, photo: ses.shots[0].photo, hand: ses.hand, shots: ses.shots.length };
   if (ses.which === 'acquired') state.skipped = false;
   state.session = null;
@@ -606,6 +624,9 @@ function runDiagnosis(saved) {
     innate: { ...innate, hand: handOf('innate', saved.profile.dominant), code: saved.innateCode },
     acquired: acquired ? { ...acquired, hand: handOf('acquired', saved.profile.dominant), code: saved.acquiredCode } : null,
   };
+  // 流年法は、いまの自分を表す利き手（なければ撮った手）の線で読む
+  const tw = result.palms.acquired ? 'acquired' : 'innate';
+  result.timeline = { which: tw, ...lifeTimeline(result.palms[tw], { birthday: saved.profile.birthday, date: saved.date }) };
   return result;
 }
 
@@ -706,6 +727,90 @@ function calendarSection(r) {
     </section>`;
 }
 
+/** 見出しの番号を、表示している欄の順に振りなおす（記録や生年月日の有無で欄の数が変わるため） */
+function renumberSections() {
+  let n = 0;
+  document.querySelectorAll('#result .r-card:not([hidden]) .r-label b').forEach((b) => { b.textContent = String(++n).padStart(2, '0'); });
+}
+
+function moundSection(r) {
+  return `
+    <section class="r-card reveal">
+      <div class="r-label"><b>00</b><h3>丘の読み</h3></div>
+      ${r.mounds.length ? `<ul class="mound-list">${r.mounds.map((m) => `
+        <li><header><b>${esc(m.name)}</b><small>${esc(m.where)}</small></header><p class="reason">${esc(m.reason)}</p><p>${esc(m.text)}</p></li>`).join('')}</ul>`
+      : '<p class="r-text">特定の丘へ強く届く線は見つかりませんでした。どの丘にもかたよらない、バランスのとれた手です。</p>'}
+      <p class="meta" style="margin-top:10px">丘は、指のつけ根や掌のふくらみのことです。写真からはふくらみの高さを測れないため、線がどの丘へ届いているかで読んでいます。</p>
+    </section>`;
+}
+
+function timelineSection(r) {
+  const tl = r.timeline;
+  const hand = HAND_JA[r.palms[tl.which].hand];
+  return `
+    <section class="r-card reveal">
+      <div class="r-label"><b>00</b><h3>人生の節目（流年法）</h3></div>
+      ${tl.events.length ? `
+        <p class="r-text">${hand}の運命線・太陽線・生命線に年齢の目盛りを当てて、節目の時期の目安を読みました。</p>
+        ${tl.now != null ? `<p class="meta">いま ${tl.now}歳${tl.next ? ` ・ 次の節目は<b>${esc(tl.next.title)}</b>` : ''}</p>` : '<p class="meta">生年月日を入れると、いまの年齢と次の節目も表示します。</p>'}
+        <div class="lines-grid">
+          <canvas id="timelineCanvas" class="palm-canvas" aria-label="線に年齢の目盛りを重ねた図"></canvas>
+          <ul class="timeline ages">${tl.events.map((e) => `
+            <li class="${e === tl.next ? 'next' : ''} ${tl.now != null && e.age < tl.now ? 'past' : ''}" style="--c:${LINE_COLORS[e.line]}">
+              <span class="when">${esc(e.title)} ・ ${LINE_LABELS[e.line]}${e === tl.next ? '<em>次の節目</em>' : ''}</span><p>${esc(e.text)}</p>
+            </li>`).join('')}</ul>
+        </div>
+        <p class="meta" style="margin-top:10px">運命線と太陽線は手首を0歳・頭脳線と交わるところを35歳・中指のつけ根を90歳、生命線は始まりを0歳とする目安です。目盛りの取り方は流派によって異なります。生命線の長さは寿命を表すものではありません。</p>`
+      : `<p class="r-text">${hand}では、時期を読む手がかりになる運命線・太陽線・生命線の枝分かれが読みとれませんでした。運命線は、もともと薄い・ない人も多い線です。</p>`}
+    </section>`;
+}
+
+function drawTimeline(r) {
+  const c = $('#timelineCanvas');
+  if (!c) return;
+  const p = r.palms[r.timeline.which];
+  // 近い高さのしるしは、文字が重ならないように左右に振り分ける
+  let last = null;
+  const marks = [...r.timeline.events].sort((a, b) => a.at[1] - b.at[1]).map((e) => {
+    const side = last && Math.abs(e.at[1] - last.at[1]) < 0.07 ? -last.side : 1;
+    last = { at: e.at, side };
+    return { at: e.at, label: `${e.age}歳`, color: LINE_COLORS[e.line], side: p.hand === 'LEFT' ? -side : side };
+  });
+  drawPalm(c, p.paths, p.branches, { hand: p.hand, scale: 1, cross: p.features.special_marks?.cross_arms, marks });
+}
+
+/** 同じ人の前回の鑑定と比べる（この端末の記録から） */
+async function fillPrevious(r) {
+  const name = (r.saved.profile.name || '').trim();
+  const box = $('#prevSection');
+  if (!name || !box) return;
+  const person = (await SH.listPeople()).find((p) => p.name === name);
+  if (!person) return;
+  const idx = person.readings.findIndex((x) => x.h === state.hash);
+  const prev = idx >= 0 ? person.readings[idx + 1] : person.readings.find((x) => x.h !== state.hash);
+  const before = prev && SH.decode(prev.h);
+  if (!before || state.result !== r) return;
+  let a, b, which;
+  try {
+    which = before.acquiredCode && r.saved.acquiredCode ? 'acquired' : 'innate';
+    a = decodeHand(which === 'acquired' ? before.acquiredCode : before.innateCode).features;
+    b = r.palms[which].features;
+  } catch { return; }
+  const changes = compareReadings(a, b);
+  const icon = { appeared: '＋', longer: '↑', clearer: '◎', faded: '－', shorter: '↓', fainter: '○' };
+  box.innerHTML = `
+    <div class="r-label"><b>00</b><h3>前回からの変化</h3></div>
+    <p class="meta">${fmtDate(prev.t)}の鑑定${prev.type ? `（${esc(prev.type)}）` : ''}と、${which === 'acquired' ? '利き手' : '生まれ持った手'}（${HAND_JA[r.palms[which].hand]}）の線を比べています。</p>
+    <p class="r-text" style="margin-top:8px">${esc(changeSummary(changes))}</p>
+    ${changes.length ? `<ul class="change-list">${changes.map((c) => `<li class="${c.kind}" style="--c:${LINE_COLORS[c.key] || '#8E5FA0'}"><i>${icon[c.kind]}</i>${esc(c.text)}</li>`).join('')}</ul>` : ''}
+    <p class="meta" style="margin-top:10px">手相は少しずつ変わると言われます。写り方のちがいでも線の見え方は変わるため、大きな変化だけを挙げています。</p>
+    <div class="r-actions"><button class="btn btn-ghost btn-sm" id="prevOpen">前回の鑑定をひらく</button></div>`;
+  box.hidden = false;
+  box.classList.add('in');
+  renumberSections();
+  $('#prevOpen').addEventListener('click', () => restoreFromHash(prev.h));
+}
+
 function renderResult(r, saveState) {
   const name = r.saved.profile.name ? `${esc(r.saved.profile.name)} さん` : 'あなた';
   const palms = r.palms;
@@ -741,9 +846,11 @@ function renderResult(r, saveState) {
       </div>
     </section>
 
+    ${moundSection(r)}
+
     <section class="r-card reveal">
       <div class="r-label"><b>02</b><h3>あなたの本質</h3></div>
-      ${r.special ? `<p class="special">${esc(r.special)}</p>` : ''}
+      ${r.marks.map((m) => `<p class="special"><b>${esc(m.name)}</b>${esc(m.text)}</p>`).join('')}
       <div class="two-col">
         <div>
           <p class="r-text">${r.archetype.text}</p>
@@ -763,6 +870,8 @@ function renderResult(r, saveState) {
       <ul class="timeline">${r.future.timeline.map((t) => `<li><span class="when">${t.label} ・ ${t.when}頃</span><p>${t.text}</p></li>`).join('')}</ul>
       <div class="fortunes">${r.fortunes.map((f) => `<div class="fortune"><small>${f.label}</small><span class="stars">${stars(f.v)}</span></div>`).join('')}</div>
     </section>
+
+    ${timelineSection(r)}
 
     <section class="r-card reveal">
       <div class="r-label"><b>04</b><h3>恋のかたち</h3></div>
@@ -801,6 +910,8 @@ function renderResult(r, saveState) {
         <p class="meta" style="margin-top:10px">線の長さを比べています。両手の変化の大きさ … ${r.change}%</p>`
       : `<p class="r-text">今回は${HAND_JA[palms.innate.hand]}だけで鑑定しました。利き手（${HAND_JA[handOf('acquired', r.saved.profile.dominant)]}）も撮ると、生まれ持った資質と、いまの自分とのちがいから「これからの流れ」をより確かに読めます。</p>`}
     </section>
+
+    <section class="r-card reveal" id="prevSection" hidden></section>
 
     ${calendarSection(r)}
 
@@ -861,9 +972,12 @@ function renderResult(r, saveState) {
   show('result');
   $('#progress').classList.remove('show');
   state.stopHero?.();
-  requestAnimationFrame(() => { state.stopHero = animatePalm($('#heroPalm'), heroPalm.paths, heroPalm.branches, { hand: heroPalm.hand, scale: 1 }); });
+  requestAnimationFrame(() => { state.stopHero = animatePalm($('#heroPalm'), heroPalm.paths, heroPalm.branches, { hand: heroPalm.hand, scale: 1, cross: heroPalm.features.special_marks?.cross_arms }); });
   state.resultView = 'diagram';
   drawResultHand();
+  drawTimeline(r);
+  renumberSections();
+  fillPrevious(r);
 
   $('#handTabs')?.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
     state.resultHand = b.dataset.h;
@@ -925,7 +1039,7 @@ function drawResultHand() {
   const which = state.resultHand;
   const p = r.palms[which];
   const photo = state.resultView === 'photo' ? state.hands[which]?.photo : null;
-  drawPalm($('#lineCanvas'), p.paths, p.branches, { hand: p.hand, photo, scale: 1 });
+  drawPalm($('#lineCanvas'), p.paths, p.branches, { hand: p.hand, photo, scale: 1, cross: p.features.special_marks?.cross_arms });
   $('#lineList').innerHTML = lineList(r.lines[which] || r.lines.innate);
   requestAnimationFrame(() => $('#lineList').querySelectorAll('.bar i').forEach((i) => { i.style.width = i.dataset.w + '%'; }));
   const t = $('#resToggle');
@@ -982,7 +1096,73 @@ async function renderRecords() {
     renderRecords();
   }));
   $('#exportBtn').disabled = people.length === 0;
+  renderCompat(people);
+  renderCorrections();
   show('records');
+}
+
+/** 記録した2人の、いちばん新しい鑑定から相性を読む */
+function renderCompat(people) {
+  const box = $('#compatBox');
+  if (people.length < 2) { box.hidden = true; return; }
+  box.hidden = false;
+  const opts = (sel) => people.map((p, i) => `<option value="${i}" ${i === sel ? 'selected' : ''}>${esc(p.name || '名前なし')} さん</option>`).join('');
+  box.innerHTML = `
+    <h3 class="compat-title">ふたりの相性</h3>
+    <p class="meta">記録した2人の、いちばん新しい鑑定の手相から読みます。</p>
+    <div class="compat-pick"><select id="compatA">${opts(0)}</select><span>×</span><select id="compatB">${opts(1)}</select></div>
+    <button class="btn btn-primary btn-sm" id="compatGo" type="button">相性を見る</button>
+    <div id="compatResult"></div>`;
+  $('#compatGo').addEventListener('click', async () => {
+    const [i, j] = [Number($('#compatA').value), Number($('#compatB').value)];
+    const out = $('#compatResult');
+    if (i === j) { out.innerHTML = '<p class="saved-note warn">ちがう2人を選んでください。</p>'; return; }
+    await knowledgeReady;
+    const who = (p) => {
+      const saved = SH.decode(p.readings[0].h);
+      if (!saved) return null;
+      try { const r = runDiagnosis(saved); return { name: p.name || '名前なし', axes: r.axes.core, type: r.archetype.name }; } catch { return null; }
+    };
+    const a = who(people[i]), b = who(people[j]);
+    if (!a || !b) { out.innerHTML = '<p class="saved-note warn">記録を読みこめませんでした。</p>'; return; }
+    const c = compatibility(a, b);
+    out.innerHTML = `
+      <div class="compat-score"><b>${c.score}</b><small>点</small><span>${esc(c.label)}</span></div>
+      <p class="r-text">${esc(c.text)}</p>
+      <div class="compare">${c.points.map((pt) => `<div class="compare-row"><span>${esc(pt.label)}</span><span class="bar acquired"><i style="width:${pt.v}%"></i></span></div><p class="compat-note">${esc(pt.text)}</p>`).join('')}</div>
+      <p class="meta" style="margin-top:8px">ぬくもり（感情線）と躍動（生命線・運命線）は近いほど通じ合い、思考の芯（頭脳線）はちがうほど補い合う、という見方で読んでいます。</p>`;
+    Sound.play(5, 0.6);
+  });
+}
+
+/** 手で線を直した記録のまとめ（写真は含まない。どの線の読みとりを直すことが多いかを確かめる） */
+function renderCorrections() {
+  const box = $('#correctBox');
+  const log = readCorrections();
+  if (!log.length) { box.hidden = true; return; }
+  box.hidden = false;
+  const pc = (x) => (x == null ? '-' : `${Math.round(x * 100)}%`);
+  box.innerHTML = `
+    <h3 class="compat-title">線の手直しの記録</h3>
+    <p class="meta">確認画面で線を手で直した回数と、自動で読みとった線とのずれ（掌の幅に対する割合）です。写真は記録していません。</p>
+    <table class="correct-table"><thead><tr><th>線</th><th>動かした</th><th>足した</th><th>消した</th><th>平均のずれ</th><th>始点</th><th>終点</th></tr></thead>
+    <tbody>${correctionStats(log).map((s) => `<tr><td>${s.name}</td><td>${s.moved}</td><td>${s.added}</td><td>${s.deleted}</td><td>${pc(s.shift)}</td><td>${pc(s.start)}</td><td>${pc(s.end)}</td></tr>`).join('')}</tbody></table>
+    <div class="r-actions">
+      <button class="btn btn-ghost btn-sm" id="correctExport" type="button">手直しの記録を書き出す</button>
+      <button class="btn btn-ghost btn-sm" id="correctClear" type="button">手直しの記録を消す</button>
+    </div>`;
+  $('#correctExport').addEventListener('click', () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify({ app: 'tenohira-biyori', kind: 'corrections', version: 1, corrections: readCorrections() }, null, 2)], { type: 'application/json' }));
+    a.download = `tenohira-corrections-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+  $('#correctClear').addEventListener('click', () => {
+    if (!confirm('線の手直しの記録をすべて消しますか？（元に戻せません）')) return;
+    localStorage.removeItem(CORRECTIONS_KEY);
+    renderCorrections();
+  });
 }
 
 async function exportRecords() {

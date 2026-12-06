@@ -54,6 +54,9 @@ export function encodeHand({ paths, branches, features }) {
     s += enc((f.clarity ?? 0.5) * 63) + enc((f.confidence ?? 0.5) * 63);
     if (branches[key]) for (const [u, v] of resample(branches[key], 3)) s += enc(qU(u)) + enc(qV(v));
   }
+  // 神秘十字線（あるときだけ、末尾に「~」と2本の腕の両端）。古い文字列はこの部分がないまま読める
+  const arms = features.special_marks?.cross_arms;
+  if (arms) s += '~' + arms.flat().map(([u, v]) => enc(qU(u)) + enc(qV(v))).join('');
   return s;
 }
 
@@ -62,6 +65,15 @@ export function decodeHand(s) {
   const paths = {}, branches = {}, features = {};
   let i = 0;
   const take = () => { if (i >= s.length) throw new Error('short'); return s[i++]; };
+  let cross = null;
+  const tilde = s.indexOf('~');
+  if (tilde >= 0) {
+    const t = s.slice(tilde + 1);
+    if (t.length !== 8) throw new Error('bad cross');
+    const pts = [0, 2, 4, 6].map((k) => [round(dU(dec(t[k]))), round(dV(dec(t[k + 1])))]);
+    cross = [[pts[0], pts[1]], [pts[2], pts[3]]];
+    s = s.slice(0, tilde);
+  }
   for (const key of SLOTS) {
     const c = take();
     if (c === '*') { if (key !== 'transverse') features[key] = { status: 'UNRESOLVED' }; continue; }
@@ -91,7 +103,11 @@ export function decodeHand(s) {
   // 運命線の始まり（生命線から・手首の近く・月丘・掌の途中）は、生命線との位置関係から組み立て直す
   if (paths.fate_line) features.fate_line.start_zone = fateStartZone(paths.fate_line, paths.life_line);
   const head = paths.head_line, life = paths.life_line;
-  features.special_marks = { transverse_crease: paths.transverse ? 'CANDIDATE' : head && paths.heart_line ? 'SEPARATE' : 'UNRESOLVED' };
+  features.special_marks = {
+    transverse_crease: paths.transverse ? 'CANDIDATE' : head && paths.heart_line ? 'SEPARATE' : 'UNRESOLVED',
+    mystic_cross: cross ? 'CANDIDATE' : head && paths.heart_line ? 'NONE' : 'UNRESOLVED',
+  };
+  if (cross) features.special_marks.cross_arms = cross;
   if (head && life) {
     features.head_line.start_gap_norm = round(Math.hypot(head[0][0] - life[0][0], head[0][1] - life[0][1]));
     const prefix = head.slice(0, Math.ceil(head.length / 3));

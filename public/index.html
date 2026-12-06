@@ -9,9 +9,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho:wght@400;500;600;700&family=Zen+Kaku+Gothic+New:wght@400;500;700&display=swap" rel="stylesheet">
-  <script type="importmap">{"imports": {"./art.mjs": "./art.mjs?v=20261206m", "./calendar-reading.mjs": "./calendar-reading.mjs?v=20261206m", "./camera.mjs": "./camera.mjs?v=20261206m", "./data.mjs": "./data.mjs?v=20261206m", "./engine.mjs": "./engine.mjs?v=20261206m", "./icons.mjs": "./icons.mjs?v=20261206m", "./missions.mjs": "./missions.mjs?v=20261206m", "./palmcode.mjs": "./palmcode.mjs?v=20261206m", "./palmlines.mjs": "./palmlines.mjs?v=20261206m", "./qr.mjs": "./qr.mjs?v=20261206m", "./reading.mjs": "./reading.mjs?v=20261206m", "./share.mjs": "./share.mjs?v=20261206m", "./vision.mjs": "./vision.mjs?v=20261206m"}}</script>
-  <link rel="stylesheet" href="style.css?v=20261206m">
-  <script type="module" src="app.mjs?v=20261206m"></script>
+  <script type="importmap">{"imports": {"./art.mjs": "./art.mjs?v=20261206n", "./calendar-reading.mjs": "./calendar-reading.mjs?v=20261206n", "./camera.mjs": "./camera.mjs?v=20261206n", "./data.mjs": "./data.mjs?v=20261206n", "./engine.mjs": "./engine.mjs?v=20261206n", "./icons.mjs": "./icons.mjs?v=20261206n", "./insights.mjs": "./insights.mjs?v=20261206n", "./missions.mjs": "./missions.mjs?v=20261206n", "./palmcode.mjs": "./palmcode.mjs?v=20261206n", "./palmlines.mjs": "./palmlines.mjs?v=20261206n", "./qr.mjs": "./qr.mjs?v=20261206n", "./reading.mjs": "./reading.mjs?v=20261206n", "./share.mjs": "./share.mjs?v=20261206n", "./vision.mjs": "./vision.mjs?v=20261206n"}}</script>
+  <link rel="stylesheet" href="style.css?v=20261206n">
+  <script type="module" src="app.mjs?v=20261206n"></script>
 </head>
 <body>
   <canvas id="ambient" aria-hidden="true"></canvas>
@@ -54,6 +54,8 @@
         <h2 class="scene-title">鑑定の記録</h2>
         <p class="story" id="recordsLead">ひらきたい鑑定を選んでください。<br>記録はこの端末の中だけに、最大20人まで保存されます。</p>
         <ul class="h-list" id="recordsList"></ul>
+        <div class="compat" id="compatBox" hidden></div>
+        <div class="compat" id="correctBox" hidden></div>
         <div class="r-actions">
           <button class="btn btn-ghost btn-sm" id="exportBtn" type="button">記録を書き出す</button>
           <label class="btn btn-ghost btn-sm">記録を読みこむ<input type="file" id="importFile" accept="application/json,.json" hidden></label>
