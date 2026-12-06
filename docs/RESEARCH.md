@@ -7,3 +7,4 @@
 - Park らの形態分類は分岐や合流を記述するための参考とした。アプリの測定値に医学的な意味を付与しない。[Park ほか](https://pmc.ncbi.nlm.nih.gov/articles/PMC2998791/)
 - 方向に基づく掌線強調を参考に、機械学習で得たランドマークと古典的画像処理を組み合わせた。認証用の撮影条件と本アプリのカメラ条件は異なる。[掌線の方向特徴を使った研究](https://pmc.ncbi.nlm.nih.gov/articles/PMC12453761/) [MediaPipe Hands](https://arxiv.org/abs/2006.10214)
 - Forer の実験は、個人向けに見える一般的な記述に対する反応を検討した。鑑定文は伝統的な象徴として表示し、本人が答えを考える問いを添える。[Forer](https://doi.org/10.1037/h0059240)
+- 鑑定文（2.0.0）は、日本語の手相解説（ゼクシィ、Oggi、TVBS など）と英語圏のパーミストリー解説（HowStuffWorks、Old Farmer's Almanac、Numerologist など）を照らし合わせ、共通する解釈だけを採用した。出典は knowledge.json の `sources` に記録している。

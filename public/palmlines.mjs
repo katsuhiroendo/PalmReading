@@ -652,6 +652,8 @@ function lifeTail(path) {
  * 稜線マップから6本の線を判定する
  * 返り値: { paths: {name: [[u,v],...]}, branches, features }
  */
+const MIN_PROMINENCE = 2.4;
+
 export function detectLines(map) {
   const paths = {}, branches = {}, features = {};
   const raw = {};
@@ -667,14 +669,16 @@ export function detectLines(map) {
   // ますかけ線：頭脳線の通り道で見つかった線が感情線と同じで、別の頭脳線がない
   let transverse = false;
   if (raw.heart_line && headFree && overlap(headFree.path, raw.heart_line.path) > 0.7 &&
-      confidenceOf(raw.head_line, CORRIDORS.head_line) < 0.5 && headFree.path[0][0] < 0.15 && headFree.length > 0.75) {
+      confidenceOf(raw.head_line, CORRIDORS.head_line) < 0.5 && headFree.path[0][0] < 0.15 && headFree.length > 0.75 &&
+      prominence(map, headFree.path) >= MIN_PROMINENCE) {
     transverse = true;
   }
 
   for (const name of PRIMARY) {
     const t = raw[name];
     const conf = confidenceOf(t, CORRIDORS[name]);
-    if (!t || conf < 0.5 || t.length < CORRIDORS[name].minLen) {
+    // 地肌のきめより十分に濃いしわだけを線とみなす（合成画像と実写で、ノイズ由来は 2 未満・実際の線は 3 以上）
+    if (!t || conf < 0.5 || t.length < CORRIDORS[name].minLen || prominence(map, t.path) < MIN_PROMINENCE) {
       features[name] = { status: 'UNRESOLVED', confidence: round(conf) };
       continue;
     }
@@ -694,7 +698,7 @@ export function detectLines(map) {
     const spec = CORRIDORS[name];
     const t = traceLine(map, spec, used);
     const conf = confidenceOf(t, spec);
-    if (!t || conf < 0.55 || t.length < spec.minLen || t.coverage < 0.6) {
+    if (!t || conf < 0.55 || t.length < spec.minLen || t.coverage < 0.6 || prominence(map, t.path) < MIN_PROMINENCE + 0.2) {
       features[name] = { status: 'UNRESOLVED', confidence: round(conf) };
       continue;
     }
@@ -727,6 +731,30 @@ export function detectLines(map) {
     features.head_line.start_overlap_distance = round(d);
   }
   return { paths, branches, features };
+}
+
+/** 掌の地肌のしわの強さ（絶対値）の中央値。線の「際立ち」を測る物差し */
+export function backgroundContrast(map) {
+  if (map._bg) return map._bg;
+  const vals = [];
+  for (let i = 0; i < map.contrast.length; i += 2) if (map.mask[i]) vals.push(map.contrast[i]);
+  vals.sort((a, b) => a - b);
+  map._bg = Math.max(vals[Math.floor(vals.length * 0.75)] || 0, 1e-6);
+  return map._bg;
+}
+
+/** 線の際立ち：線に沿ったしわの強さ（中央値）÷ 地肌のしわの強さ。ノイズだけの肌では 1 前後 */
+export function prominence(map, path) {
+  const vals = path.map(([u, v]) => {
+    const x = Math.round(toPxU(u)), y = Math.round(toPxV(v));
+    let best = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const i = (y + dy) * S + (x + dx);
+      if (i >= 0 && i < map.contrast.length) best = Math.max(best, map.contrast[i]);
+    }
+    return best;
+  }).sort((a, b) => a - b);
+  return vals[Math.floor(vals.length / 2)] / backgroundContrast(map);
 }
 
 /** 鮮明さ：掌の中のラプラシアンの分散（正規化座標なので撮影距離に左右されにくい） */

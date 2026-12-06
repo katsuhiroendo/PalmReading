@@ -605,3 +605,5 @@ main { position: relative; z-index: 1; }
 .sources { font-size: 12px; padding-left: 1.2em; }
 .sources li { margin-bottom: 4px; }
 .sources a { color: var(--ink-soft); }
+.paint .scene-head { flex-wrap: wrap; }
+.paint .scene-layer { white-space: nowrap; }

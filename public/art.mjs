@@ -162,6 +162,26 @@ function pathLength(pts) { let d = 0; for (let i = 1; i < pts.length; i++) d += 
 /**
  * 手のひらの図を描く。opts: { hand:'LEFT'|'RIGHT', progress:0..1, tint, photo（正規化掌画像のキャンバス）, labels }
  */
+// 写真のふちをやわらかくぼかす（四角い切り口を見せない）
+const featherCache = new WeakMap();
+function feathered(photo) {
+  if (featherCache.has(photo)) return featherCache.get(photo);
+  const w = photo.width, h = photo.height;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(photo, 0, 0);
+  ctx.globalCompositeOperation = 'destination-in';
+  const f = 0.12;
+  const gx = ctx.createLinearGradient(0, 0, w, 0);
+  gx.addColorStop(0, 'rgba(0,0,0,0)'); gx.addColorStop(f, '#000'); gx.addColorStop(1 - f, '#000'); gx.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = gx; ctx.fillRect(0, 0, w, h);
+  const gy = ctx.createLinearGradient(0, 0, 0, h);
+  gy.addColorStop(0, 'rgba(0,0,0,0)'); gy.addColorStop(f * 1.6, '#000'); gy.addColorStop(1 - f, '#000'); gy.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = gy; ctx.fillRect(0, 0, w, h);
+  featherCache.set(photo, c);
+  return c;
+}
+
 export function drawPalm(canvas, paths, branches = {}, opts = {}) {
   const { hand = 'LEFT', progress = 1, tint = '#F6E3DA', photo = null, scale = 1 } = opts;
   canvas.width = BOX.w * scale; canvas.height = BOX.h * scale;
@@ -169,7 +189,8 @@ export function drawPalm(canvas, paths, branches = {}, opts = {}) {
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
   ctx.clearRect(0, 0, BOX.w, BOX.h);
   ctx.save();
-  if (hand === 'RIGHT') { ctx.translate(BOX.w, 0); ctx.scale(-1, 1); }
+  // 図の基本形は「右手の手のひらを正面から見た形」（親指が左）。掌の座標は人差し指側が u=0 なので、左手は左右を反転する
+  if (hand === 'LEFT') { ctx.translate(BOX.w, 0); ctx.scale(-1, 1); }
   const outline = new Path2D(OUTLINE);
   // 水彩のような淡い塗り
   const g = ctx.createRadialGradient(330, 470, 40, 330, 470, 380);
@@ -180,7 +201,7 @@ export function drawPalm(canvas, paths, branches = {}, opts = {}) {
   if (photo) {
     // 正規化掌画像（u: -0.1〜1.1, v: -0.12〜1.08）を図の座標に合わせて重ねる
     const [x0, y0] = BOX.map(-0.1, -0.12), [x1, y1] = BOX.map(1.1, 1.08);
-    ctx.globalAlpha = 0.92; ctx.drawImage(photo, x0, y0, x1 - x0, y1 - y0); ctx.globalAlpha = 1;
+    ctx.globalAlpha = 0.92; ctx.drawImage(feathered(photo), x0, y0, x1 - x0, y1 - y0); ctx.globalAlpha = 1;
   }
   // 丘のふくらみ（ほのかな陰影）
   for (const [u, v, r] of [[0.18, 0.72, 120], [0.8, 0.72, 100]]) {
