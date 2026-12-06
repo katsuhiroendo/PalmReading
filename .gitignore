@@ -4,3 +4,6 @@
 /public/_tmp/
 /public/_debug.html
 /tests/fixtures/real/
+
+# BGM の元の音源（公開用は public/audio/bgm.mp3）
+/BGM/
