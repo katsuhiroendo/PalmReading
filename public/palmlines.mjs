@@ -661,6 +661,10 @@ function refineLine(map, spec, pathNorm, suppress) {
   const maxExtend = Math.max(12, Math.round(0.4 * (A[A.length - 1] - A[0])));
   const extend = (dir) => {
     let miss = 0, added = 0, bridges = 0;
+    // のばす前の端の向き。のばした部分がこの向きから大きく曲がらないようにする（別のしわへ乗りかえない）
+    const e0 = dir > 0 ? C.length - 1 : 0, e1 = dir > 0 ? Math.max(0, C.length - 13) : Math.min(C.length - 1, 12);
+    const aA = A[e0], aC = C[e0], aSlope = (C[e0] - C[e1]) / ((A[e0] - A[e1]) || 1);
+    const inCone = (a, c) => Math.abs(c - (aC + aSlope * (a - aA))) <= 1.5 + 0.25 * Math.abs(a - aA);
     for (let step = 0; step < maxExtend; step++) {
       const n = C.length;
       const k0 = dir > 0 ? n - 1 : 0;
@@ -672,7 +676,8 @@ function refineLine(map, spec, pathNorm, suppress) {
       let best = -1, bd = 0;
       for (let d = -2; d <= 2; d += 0.5) {
         const [x, y] = xy(a, pred + d);
-        const g = inHard(pred + d) ? ridgeGain(map, x, y, vertical ? slope : 1, vertical ? 1 : slope, suppress) - 0.03 * Math.abs(d) : -1;
+        let g = inHard(pred + d) ? ridgeGain(map, x, y, vertical ? slope : 1, vertical ? 1 : slope, suppress) - 0.03 * Math.abs(d) : -1;
+        if (g >= 0 && !inCone(a, pred + d)) g = 0;   // 向きから外れたしわは「続いていない」とみなす
         if (g > best) { best = g; bd = d; }
       }
       if (best < 0) break;                 // 掌の外・ほかの線・探してよい範囲の外
@@ -686,7 +691,7 @@ function refineLine(map, spec, pathNorm, suppress) {
         const m = C.length, e = dir > 0 ? m - 1 : 0, f = dir > 0 ? Math.max(0, m - 13) : Math.min(m - 1, 12);
         const sl = (C[e] - C[f]) / ((A[e] - A[f]) || 1);
         const r = bridges < 2 ? resumeAhead(dir, A[e], C[e], sl) : null;
-        if (!r || A[e] + dir * (r.g + 6) < axLo || A[e] + dir * (r.g + 6) > axHi) break;
+        if (!r || !inCone(A[e] + dir * r.g, r.c) || A[e] + dir * (r.g + 6) < axLo || A[e] + dir * (r.g + 6) > axHi) break;
         bridges++;
         // 途切れをまっすぐ埋める（最後の平滑化でなめらかな曲線になる）
         for (let t = 1; t <= r.g; t++) {
@@ -1001,7 +1006,9 @@ export function detectLines(map) {
       if (Math.abs(b[0] - a[0]) > 0.45 * Math.abs(b[1] - a[1])) t = null;
     }
     const conf = confidenceOf(t, spec);
-    if (!t || conf < 0.55 || t.length < spec.minLen || t.coverage < 0.6 || prominence(map, t.path) < MIN_PROMINENCE + 0.2) {
+    // 補助線は主要線より厳しく見る。ただし途切れなく長く続く確かな線は、きめの細かい手（地肌のしわが多い）でも主要線と同じ基準で採る
+    const steady = t && conf >= 0.9 && t.coverage >= 0.75 && t.length >= 1.5 * spec.minLen;
+    if (!t || conf < 0.55 || t.length < spec.minLen || t.coverage < 0.6 || prominence(map, t.path) < MIN_PROMINENCE + (steady ? 0 : 0.2)) {
       features[name] = { status: 'UNRESOLVED', confidence: round(conf) };
       continue;
     }

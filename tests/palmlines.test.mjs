@@ -126,3 +126,10 @@ test('vertical lines on the little-finger side never cross, and a slanted crease
     }
   }
 });
+
+test('plain skin texture produces no secondary lines either', () => {
+  for (const seed of [3, 8, 11]) {
+    const { paths } = analyze(makeImage({ lines: [], seed, noise: 22 }));
+    for (const key of ['fate_line', 'sun_line', 'mercury_line']) assert.ok(!paths[key], `${key} invented from noise (seed ${seed})`);
+  }
+});

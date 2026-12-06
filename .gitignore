@@ -3,3 +3,4 @@
 .claude/
 /public/_tmp/
 /public/_debug.html
+/tests/fixtures/real/

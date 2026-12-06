@@ -45,6 +45,38 @@ export function snapshot(source, width, height, max = 1600) {
   return canvas;
 }
 
+/** 画像のまわりに灰色の余白を足す（手首や親指のつけ根が画面のふちで切れていると、手の検出に失敗しやすいため） */
+function padCanvas(canvas, pad) {
+  const px = Math.round(canvas.width * pad), py = Math.round(canvas.height * pad);
+  const c = document.createElement('canvas');
+  c.width = canvas.width + 2 * px; c.height = canvas.height + 2 * py;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(canvas, px, py);
+  return { canvas: c, px, py };
+}
+
+/**
+ * inspect と同じ。ただし手が見つからなければ、余白を足した画像でもう一度探す
+ * （実写で、手首・親指のつけ根が切れた近い写真は、15%の余白で見つかるようになった）。
+ * 余白を足したときは r.offset に余白の画素数、r.baseWidth に元の幅を入れる（画面に重ねて描くとき用）
+ */
+export function inspectRobust(canvas, model, expectedHand, opts = {}, pads = [0.15, 0.1, 0.2]) {
+  const r = inspect(canvas, model, expectedHand, opts);
+  if (r.landmarks) return r;
+  for (const pad of pads) {
+    const p = padCanvas(canvas, pad);
+    const r2 = inspect(p.canvas, model, expectedHand, opts);
+    if (!r2.landmarks) continue;
+    r2.offset = { x: p.px, y: p.py };
+    r2.baseWidth = canvas.width;
+    // 静止の判定などに使う骨格点は、元の画像の座標に戻す
+    r2.landmarks = r2.landmarks.map((l) => ({ ...l, x: (l.x * p.canvas.width - p.px) / canvas.width, y: (l.y * p.canvas.height - p.py) / canvas.height }));
+    return r2;
+  }
+  return r;
+}
+
 const THRESHOLDS = {
   sharp: 9,          // ラプラシアン分散（正規化した掌画像）
   brightLow: 85, brightHigh: 225, clipped: 0.06,
