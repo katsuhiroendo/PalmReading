@@ -157,6 +157,54 @@ const OUTLINE = 'M226 690 C232 648 228 622 206 595 C178 564 156 528 135 492 L73 
   + 'C508 172 518 187 514 205 L490 400 C483 478 468 539 431 588 C401 627 401 650 407 690 Z';
 const BOX = { w: 580, h: 722, map: (u, v) => [196 + 300 * u, 318 + 300 * v] };
 
+/** 掌の座標 → 図のキャンバス座標（左手は左右反転） */
+export function palmPoint(u, v, hand = 'LEFT') { const [x, y] = BOX.map(u, v); return [hand === 'LEFT' ? BOX.w - x : x, y]; }
+/** 図のキャンバス座標 → 掌の座標 */
+export function palmFromCanvas(x, y, hand = 'LEFT') { const X = hand === 'LEFT' ? BOX.w - x : x; return [(X - 196) / 300, (y - 318) / 300]; }
+
+// しわを強調したモノクロ画像（手で線を直すときの下絵）。青みの強い濃淡から、周りの平均との差だけを取り出して濃淡を広げる
+const enhanceCache = new WeakMap();
+export function enhancedPhoto(photo) {
+  if (enhanceCache.has(photo)) return enhanceCache.get(photo);
+  const w = photo.width, h = photo.height;
+  const src = photo.getContext('2d').getImageData(0, 0, w, h).data;
+  const g = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) g[i] = 0.05 * src[i * 4] + 0.25 * src[i * 4 + 1] + 0.7 * src[i * 4 + 2];
+  // 積分画像で局所平均（肌の外は数えない）
+  const W1 = w + 1, I = new Float64Array(W1 * (h + 1)), N = new Float64Array(W1 * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let row = 0, cnt = 0;
+    for (let x = 0; x < w; x++) {
+      const k = y * w + x, on = src[k * 4 + 3] > 0 ? 1 : 0;
+      row += g[k] * on; cnt += on;
+      I[(y + 1) * W1 + x + 1] = I[y * W1 + x + 1] + row; N[(y + 1) * W1 + x + 1] = N[y * W1 + x + 1] + cnt;
+    }
+  }
+  const r = Math.max(4, Math.round(w * 0.035));
+  const d = new Float32Array(w * h);
+  const box = (A, x0, y0, x1, y1) => A[y1 * W1 + x1] - A[y0 * W1 + x1] - A[y1 * W1 + x0] + A[y0 * W1 + x0];
+  const vals = [];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const k = y * w + x;
+    if (!src[k * 4 + 3]) continue;
+    const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1), y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
+    d[k] = g[k] - box(I, x0, y0, x1, y1) / Math.max(1, box(N, x0, y0, x1, y1));
+    vals.push(d[k]);
+  }
+  const sorted = Float32Array.from(vals.length ? vals : [0, 1]).sort();
+  const lo = sorted[Math.floor(sorted.length * 0.02)], hi = sorted[Math.floor(sorted.length * 0.98)];
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const ctx = c.getContext('2d'); const out = ctx.createImageData(w, h);
+  for (let i = 0; i < w * h; i++) {
+    const t = Math.max(0, Math.min(1, (d[i] - lo) / ((hi - lo) || 1)));
+    const val = 255 * Math.pow(t, 0.8), a = src[i * 4 + 3];
+    out.data[i * 4] = val; out.data[i * 4 + 1] = val * 0.97; out.data[i * 4 + 2] = val * 0.94; out.data[i * 4 + 3] = a;
+  }
+  ctx.putImageData(out, 0, 0);
+  enhanceCache.set(photo, c);
+  return c;
+}
+
 function pathLength(pts) { let d = 0; for (let i = 1; i < pts.length; i++) d += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]); return d; }
 
 /**
@@ -183,7 +231,7 @@ function feathered(photo) {
 }
 
 export function drawPalm(canvas, paths, branches = {}, opts = {}) {
-  const { hand = 'LEFT', progress = 1, tint = '#F6E3DA', photo = null, scale = 1, region = null } = opts;
+  const { hand = 'LEFT', progress = 1, tint = '#F6E3DA', photo = null, scale = 1, region = null, focus = null, handles = null } = opts;
   canvas.width = BOX.w * scale; canvas.height = BOX.h * scale;
   const ctx = canvas.getContext('2d');
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
@@ -229,8 +277,9 @@ export function drawPalm(canvas, paths, branches = {}, opts = {}) {
       }
       ctx.stroke();
     };
-    draw(s.w * 2.6, '#FFFDF8', 0.75);
-    draw(s.w, LINE_COLORS[s.k] || '#A8843F', 0.95);
+    const dim = focus && s.k !== focus ? 0.35 : 1;
+    draw(s.w * 2.6, '#FFFDF8', 0.75 * dim);
+    draw(s.w, LINE_COLORS[s.k] || '#A8843F', 0.95 * dim);
   });
   ctx.globalAlpha = 1;
   ctx.restore();
@@ -243,6 +292,15 @@ export function drawPalm(canvas, paths, branches = {}, opts = {}) {
     ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x0, y0, x1 - x0, y1 - y0, 18) : ctx.rect(x0, y0, x1 - x0, y1 - y0);
     ctx.fill(); ctx.stroke();
     ctx.restore();
+  }
+  // 手で直すときのつまみ
+  if (handles?.pts) {
+    for (const [u, v] of handles.pts) {
+      const [x, y] = BOX.map(u, v);
+      ctx.beginPath(); ctx.arc(x, y, 13, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255,253,248,.92)'; ctx.fill();
+      ctx.lineWidth = 4; ctx.strokeStyle = handles.color || '#A8843F'; ctx.stroke();
+    }
   }
   ctx.restore();
 }

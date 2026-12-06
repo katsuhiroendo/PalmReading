@@ -39,3 +39,28 @@ test('plain skin texture produces no main lines', () => {
   const { paths } = analyze(makeImage({ lines: [], seed: 3 }));
   for (const key of Object.keys(TRUE)) assert.ok(!paths[key], `${key} should not be invented from noise`);
 });
+
+test('line ends match the drawn creases, so the coloured line has the same length', () => {
+  for (const seed of [1, 4]) {
+    const { paths } = analyze(makeImage({ seed }));
+    for (const key of Object.keys(TRUE)) {
+      const p = paths[key];
+      const ends = [TRUE[key](0), TRUE[key](1)];
+      for (const end of [p[0], p[p.length - 1]]) {
+        const d = Math.min(...ends.map(([a, b]) => Math.hypot(end[0] - a, end[1] - b)));
+        assert.ok(d < 0.07, `${key} (seed ${seed}) end is ${d.toFixed(3)} away from the real end`);
+      }
+    }
+  }
+});
+
+test('the head line never runs above the heart line', () => {
+  for (const seed of [1, 2, 5]) {
+    const { paths } = analyze(makeImage({ seed }));
+    const heart = paths.heart_line, head = paths.head_line;
+    for (const [u, v] of head) {
+      const near = heart.reduce((b, p) => (Math.abs(p[0] - u) < Math.abs(b[0] - u) ? p : b));
+      if (Math.abs(near[0] - u) < 0.02) assert.ok(v > near[1], `head line crosses the heart line at u=${u.toFixed(2)} (seed ${seed})`);
+    }
+  }
+});

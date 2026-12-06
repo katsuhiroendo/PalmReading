@@ -2,7 +2,7 @@
 // はじめの質問 → 深呼吸 → 生まれ持った手を撮る → 確認 → 問い1 → 利き手を撮る → 確認 → 問い2 → 問い3 → 鑑定中 → 結果
 import { loadModel } from './vision.mjs';
 import { createCapture, analyzeImageFile } from './camera.mjs';
-import { encodeHand, decodeHand } from './palmcode.mjs';
+import { encodeHand, decodeHand, spline, resample } from './palmcode.mjs';
 import { LINE_KEYS } from './palmlines.mjs';
 import { nextMission, missingLines, mergeShots, MAX_EXTRA_SHOTS } from './missions.mjs';
 import { chooseQuestion, diagnose } from './engine.mjs';
@@ -10,7 +10,7 @@ import { ADAPT_LEAD, THEMES, DOMINANT } from './data.mjs';
 import * as SH from './share.mjs';
 import * as QR from './qr.mjs';
 import { icon } from './icons.mjs';
-import { Ambient, Sound, Music, LINE_COLORS, LINE_LABELS, drawPalm, animatePalm, renderCard } from './art.mjs';
+import { Ambient, Sound, Music, LINE_COLORS, LINE_LABELS, drawPalm, animatePalm, renderCard, palmPoint, palmFromCanvas, enhancedPhoto } from './art.mjs';
 import { calendarReading } from './calendar-reading.mjs';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -286,12 +286,7 @@ function handleShot(out) {
     ses.tried.add(mission.key);
     ses.shots.push({ det: out.det, photo: out.photo, quality: out.quality, warnings: out.warnings || [], label: mission.short, mission });
   }
-  const merged = mergeShots(ses.shots.map((s) => ({ det: s.det })));
-  // 保存する形（文字列）に一度通して、鑑定と同じ値で確認する
-  const code = encodeHand(merged);
-  ses.merged = merged;
-  ses.code = code;
-  ses.decoded = decodeHand(code);
+  rebuild();
   const after = missingLines(ses.decoded.features);
   ses.found = mission ? before.filter((k) => !after.includes(k)) : [];
   ses.lastMission = mission;
@@ -300,16 +295,126 @@ function handleShot(out) {
   toReview();
 }
 
+/** 全部の写真から線を選び直し、手で直した線を上書きして、保存する形（文字列）に一度通す（鑑定と同じ値で確認する） */
+function rebuild() {
+  const ses = state.session;
+  ses.edits ||= {};
+  const merged = mergeShots(ses.shots.map((s) => ({ det: s.det })));
+  ses.merged = merged;
+  ses.auto = decodeHand(encodeHand(merged));
+  const paths = { ...ses.auto.paths }, branches = { ...ses.auto.branches }, features = { ...ses.auto.features };
+  for (const [k, pts] of Object.entries(ses.edits)) {
+    delete branches[k];
+    if (!pts) { delete paths[k]; features[k] = { status: 'UNRESOLVED' }; continue; }
+    paths[k] = spline(pts, 8);
+    const prev = features[k]?.status === 'DETECTED' ? features[k] : { clarity: 0.6, breaks: 0, shape_model: 'CURVE' };
+    // 手で直した線は「確かな線」として扱う。分かれ目は形が変わったので読み直さない
+    features[k] = { ...prev, confidence: 1, branch_type: 'UNASSESSED' };
+  }
+  ses.code = encodeHand({ paths, branches, features });
+  ses.decoded = decodeHand(ses.code);
+}
+
+// ---------- 手で線を直す ----------
+// 線の典型的な通り道（掌の座標・読む向き）。見つからなかった線を手で足すときの出発点
+const TEMPLATES = {
+  heart_line: [[0.97, 0.22], [0.78, 0.21], [0.58, 0.18], [0.4, 0.15], [0.22, 0.12]],
+  head_line: [[0.04, 0.3], [0.24, 0.36], [0.44, 0.41], [0.62, 0.46], [0.8, 0.5]],
+  life_line: [[0.12, 0.24], [0.22, 0.41], [0.28, 0.58], [0.33, 0.75], [0.37, 0.92]],
+  fate_line: [[0.5, 0.95], [0.48, 0.78], [0.46, 0.6], [0.44, 0.42], [0.42, 0.25]],
+  sun_line: [[0.65, 0.7], [0.645, 0.55], [0.64, 0.4], [0.635, 0.24], [0.63, 0.08]],
+  mercury_line: [[0.69, 0.85], [0.72, 0.67], [0.76, 0.49], [0.79, 0.3], [0.84, 0.12]],
+};
+const editPoints = (k) => {
+  const ses = state.session;
+  if (k in ses.edits) return ses.edits[k];
+  const p = ses.auto.paths[k];
+  return p ? resample(p, 5) : null;
+};
+
+function setEditing(on) {
+  const ses = state.session;
+  ses.editing = on;
+  if (on && state.view === 'diagram') state.view = 'enhanced';
+  if (on) return selectEditLine(ses.editKey || LINE_KEYS.find((k) => !ses.decoded.paths[k]) || 'heart_line');
+  ses.editKey = null;
+  toReview({ quiet: true });
+}
+
+function selectEditLine(k) {
+  const ses = state.session;
+  ses.editKey = k;
+  // 見つからなかった線は、典型的な位置に仮の線を置いてから動かしてもらう
+  if (!editPoints(k)) { ses.edits[k] = TEMPLATES[k].map((p) => [...p]); rebuild(); }
+  toReview({ quiet: true });
+}
+
+function editAction(kind) {
+  const ses = state.session, k = ses.editKey;
+  if (!k) return;
+  if (kind === 'delete') ses.edits[k] = null;
+  else delete ses.edits[k];
+  rebuild();
+  toReview({ quiet: true });
+}
+
+function attachEditor() {
+  const canvas = $('#revCanvas');
+  let drag = null;
+  const toPalm = (e) => {
+    const r = canvas.getBoundingClientRect();
+    return palmFromCanvas((e.clientX - r.left) * (canvas.width / r.width), (e.clientY - r.top) * (canvas.height / r.height), state.session.hand);
+  };
+  canvas.addEventListener('pointerdown', (e) => {
+    const ses = state.session;
+    if (!ses?.editing || !ses.editKey) return;
+    const [u, v] = toPalm(e);
+    const pts = editPoints(ses.editKey);
+    if (!pts) return;
+    let best = -1, bd = 0.07;
+    pts.forEach(([a, b], i) => { const d = Math.hypot(a - u, b - v); if (d < bd) { bd = d; best = i; } });
+    if (best < 0) {
+      // つまみ以外に触れたら、近くの別の線を選ぶ
+      let pick = null, pd = 0.035;
+      for (const k of LINE_KEYS) for (const [a, b] of ses.decoded.paths[k] || []) { const d = Math.hypot(a - u, b - v); if (d < pd) { pd = d; pick = k; } }
+      if (pick && pick !== ses.editKey) selectEditLine(pick);
+      return;
+    }
+    e.preventDefault();
+    canvas.setPointerCapture(e.pointerId);
+    drag = { pts: pts.map((p) => [...p]), i: best };
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const [u, v] = toPalm(e);
+    drag.pts[drag.i] = [Math.max(-0.08, Math.min(1.08, u)), Math.max(-0.1, Math.min(1.06, v))];
+    const ses = state.session;
+    const paths = { ...ses.decoded.paths, [ses.editKey]: spline(drag.pts, 8) };
+    drawReview({ paths, handles: drag.pts });
+  });
+  const end = () => {
+    if (!drag) return;
+    const ses = state.session;
+    ses.edits[ses.editKey] = drag.pts;
+    drag = null;
+    rebuild();
+    toReview({ quiet: true });
+  };
+  canvas.addEventListener('pointerup', end);
+  canvas.addEventListener('pointercancel', end);
+}
+
 // ---------- 撮影の確認 ----------
 const PRIMARY_LINES = ['heart_line', 'head_line', 'life_line'];
 
-function toReview() {
+function toReview({ quiet = false } = {}) {
   const ses = state.session;
   const { which, hand, decoded } = ses;
-  state.view = 'photo';
+  if (!quiet) { state.view = 'photo'; ses.editing = false; ses.editKey = null; }
   $('#revLayer').textContent = `${which === 'innate' ? '生まれ持った手' : '利き手'}（${HAND_JA[hand]}）・ 写真 ${ses.shots.length}枚`;
   const f = decoded.features;
-  const missing = missingLines(f);
+  // 手で消した線は「ない線」と決めたものなので、もう探さない
+  const missing = missingLines(f).filter((k) => !(k in (ses.edits || {})));
   const primaryMissing = missing.filter((k) => PRIMARY_LINES.includes(k));
   const extra = ses.shots.length - 1;
   const next = nextMission(missing, ses.tried, extra);
@@ -322,7 +427,7 @@ function toReview() {
       : `「${esc(ses.lastMission.short)}」では${esc(ses.lastMission.lines)}を確かめられませんでした。`;
     story += '<br>';
   }
-  if (!missing.length) story += '6本の線をすべて読みとれました。';
+  if (!missing.length) story += Object.values(ses.edits || {}).some((p) => !p) ? '線をすべて確かめました。' : '6本の線をすべて読みとれました。';
   else if (!primaryMissing.length) story += `基本の3本を読みとれました。${names(missing)}はまだ見つかっていません。`;
   else story += `${names(primaryMissing)}がまだ見つかっていません。`;
   if (missing.length && next) {
@@ -334,13 +439,24 @@ function toReview() {
   if (decoded.paths.transverse) story += '<br>感情線と頭脳線がつながった<em>ますかけ線</em>の候補があります。';
   const warnings = ses.shots[ses.shots.length - 1].warnings;
   if (warnings.length) story += `<br><small>${warnings.map(esc).join('／')}</small>`;
+  const edited = Object.keys(ses.edits || {}).filter((k) => ses.edits[k]);
+  const removed = Object.keys(ses.edits || {}).filter((k) => !ses.edits[k]);
+  if (ses.editing) {
+    const k = ses.editKey;
+    story = `<em>${LINE_LABELS[k]}</em>を直しています。図の丸いつまみを指で動かして、写真のしわに重ねてください。`
+      + '<br><small>下の線の名前を押すと、直す線を切りかえます。「しわを強調」にすると、しわがモノクロで浮かびあがって見やすくなります。</small>';
+  } else if (edited.length || removed.length) {
+    const said = [edited.length ? `${names(edited)}は手で直しました` : '', removed.length ? `${names(removed)}は手で消しました` : ''].filter(Boolean).join('。');
+    story += `<br><small>${said}。</small>`;
+  }
   $('#revStory').innerHTML = story;
   const src = ses.merged.sources || {};
   $('#revLines').innerHTML = [...LINE_KEYS, 'transverse'].filter((k) => k !== 'transverse' || decoded.paths.transverse).map((k) => {
     const on = Boolean(decoded.paths[k]);
     const from = on && ses.shots.length > 1 && src[k] != null ? `・${ses.shots[src[k]].label}` : '';
-    const conf = on && f[k] ? `${Math.round((f[k].confidence ?? 0.5) * 100)}%${from}` : on ? '' : '見つからず';
-    return `<li class="${on ? '' : 'off'} ${ses.found?.includes(k) ? 'new' : ''}" style="--c:${LINE_COLORS[k]}"><i></i>${LINE_LABELS[k]}<small>${conf}</small></li>`;
+    const conf = k in (ses.edits || {}) ? (on ? '手で修正' : '手で消去') : on && f[k] ? `${Math.round((f[k].confidence ?? 0.5) * 100)}%${from}` : on ? '' : '見つからず';
+    const cls = [on ? '' : 'off', ses.found?.includes(k) ? 'new' : '', ses.editing && k !== 'transverse' ? 'pick' : '', ses.editKey === k ? 'sel' : ''].join(' ');
+    return `<li class="${cls}" data-key="${k}" style="--c:${LINE_COLORS[k]}"><i></i>${LINE_LABELS[k]}<small>${conf}</small></li>`;
   }).join('');
   const q = ses.shots[0].quality || {};
   $('#revMeta').textContent = `鮮明さ ${q.sharpness ?? '-'} ・ ％は線の確からしさ${extra ? ` ・ 追加撮影 ${extra}回` : ''}`;
@@ -351,15 +467,31 @@ function toReview() {
   $('#acceptBtn').className = `btn ${primaryMissing.length && next ? 'btn-ghost' : 'btn-primary'}`;
   $('#acceptBtn').textContent = primaryMissing.length && next ? 'このまま進む' : 'この手で進む';
   $('#retakeBtn').textContent = ses.lastMission ? 'いまの追加撮影をやり直す' : '撮り直す';
+  $('#editBtn').textContent = ses.editing ? '直し終える' : '線を手で直す';
+  $('#editBar').hidden = !ses.editing;
+  if (ses.editing) {
+    const k = ses.editKey;
+    $('#editDelete').hidden = !decoded.paths[k];
+    $('#editReset').hidden = !(k in ses.edits);
+  }
+  for (const id of ['#searchBtn', '#acceptBtn', '#retakeBtn']) if (ses.editing) $(id).hidden = true;
+  if (!ses.editing) { $('#acceptBtn').hidden = false; $('#retakeBtn').hidden = false; }
+  $('#revCanvas').classList.toggle('editing', Boolean(ses.editing));
   drawReview();
-  Sound.chord(ses.found?.length ? [0, 2, 4, 7] : [0, 2, 4]);
+  if (!quiet) Sound.chord(ses.found?.length ? [0, 2, 4, 7] : [0, 2, 4]);
   show('review');
 }
 
-function drawReview() {
+function drawReview(live = null) {
   const ses = state.session;
   if (!ses?.decoded) return;
-  drawPalm($('#revCanvas'), ses.decoded.paths, ses.decoded.branches, { hand: ses.hand, photo: state.view === 'photo' ? ses.shots[0].photo : null, scale: 1 });
+  const photo = ses.shots[0].photo;
+  const bg = state.view === 'photo' ? photo : state.view === 'enhanced' ? enhancedPhoto(photo) : null;
+  const k = ses.editing ? ses.editKey : null;
+  drawPalm($('#revCanvas'), live?.paths || ses.decoded.paths, ses.decoded.branches, {
+    hand: ses.hand, photo: bg, scale: 1, focus: k,
+    handles: k ? { pts: live?.handles || editPoints(k) || [], color: LINE_COLORS[k] } : null,
+  });
   document.querySelectorAll('#revToggle button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === state.view)));
 }
 
@@ -377,9 +509,7 @@ function retake() {
   // 直前の追加撮影を取り消して、同じ条件でもう一度
   ses.shots.pop();
   ses.tried.delete(ses.lastMission.key);
-  ses.merged = mergeShots(ses.shots.map((s) => ({ det: s.det })));
-  ses.code = encodeHand(ses.merged);
-  ses.decoded = decodeHand(ses.code);
+  rebuild();
   ses.mission = ses.lastMission;
   ses.lastMission = null;
   renderCaptureScreen();
@@ -908,6 +1038,14 @@ function init() {
   $('#revToggle').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { state.view = b.dataset.view; drawReview(); }));
   $('#retakeBtn').addEventListener('click', retake);
   $('#searchBtn').addEventListener('click', startMission);
+  $('#editBtn').addEventListener('click', () => setEditing(!state.session?.editing));
+  $('#editDelete').addEventListener('click', () => editAction('delete'));
+  $('#editReset').addEventListener('click', () => editAction('reset'));
+  $('#revLines').addEventListener('click', (e) => {
+    const li = e.target.closest('li[data-key]');
+    if (li && state.session?.editing && li.dataset.key !== 'transverse') selectEditLine(li.dataset.key);
+  });
+  attachEditor();
   $('#acceptBtn').addEventListener('click', acceptHand);
 
   $('#logoBtn').addEventListener('click', () => {

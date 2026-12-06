@@ -9,9 +9,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho:wght@400;500;600;700&family=Zen+Kaku+Gothic+New:wght@400;500;700&display=swap" rel="stylesheet">
-  <script type="importmap">{"imports": {"./art.mjs": "./art.mjs?v=20261206d", "./calendar-reading.mjs": "./calendar-reading.mjs?v=20261206d", "./camera.mjs": "./camera.mjs?v=20261206d", "./data.mjs": "./data.mjs?v=20261206d", "./engine.mjs": "./engine.mjs?v=20261206d", "./icons.mjs": "./icons.mjs?v=20261206d", "./missions.mjs": "./missions.mjs?v=20261206d", "./palmcode.mjs": "./palmcode.mjs?v=20261206d", "./palmlines.mjs": "./palmlines.mjs?v=20261206d", "./qr.mjs": "./qr.mjs?v=20261206d", "./reading.mjs": "./reading.mjs?v=20261206d", "./share.mjs": "./share.mjs?v=20261206d", "./vision.mjs": "./vision.mjs?v=20261206d"}}</script>
-  <link rel="stylesheet" href="style.css?v=20261206d">
-  <script type="module" src="app.mjs?v=20261206d"></script>
+  <script type="importmap">{"imports": {"./art.mjs": "./art.mjs?v=20261206e", "./calendar-reading.mjs": "./calendar-reading.mjs?v=20261206e", "./camera.mjs": "./camera.mjs?v=20261206e", "./data.mjs": "./data.mjs?v=20261206e", "./engine.mjs": "./engine.mjs?v=20261206e", "./icons.mjs": "./icons.mjs?v=20261206e", "./missions.mjs": "./missions.mjs?v=20261206e", "./palmcode.mjs": "./palmcode.mjs?v=20261206e", "./palmlines.mjs": "./palmlines.mjs?v=20261206e", "./qr.mjs": "./qr.mjs?v=20261206e", "./reading.mjs": "./reading.mjs?v=20261206e", "./share.mjs": "./share.mjs?v=20261206e", "./vision.mjs": "./vision.mjs?v=20261206e"}}</script>
+  <link rel="stylesheet" href="style.css?v=20261206e">
+  <script type="module" src="app.mjs?v=20261206e"></script>
 </head>
 <body>
   <canvas id="ambient" aria-hidden="true"></canvas>
@@ -136,16 +136,21 @@
           </div>
           <div class="canvas-frame"><canvas id="revCanvas" class="palm-canvas"></canvas></div>
           <div class="seg-row view-toggle" id="revToggle">
-            <button aria-pressed="true" data-view="photo">写真に重ねる</button><button aria-pressed="false" data-view="diagram">図で見る</button>
+            <button aria-pressed="true" data-view="photo">写真に重ねる</button><button aria-pressed="false" data-view="enhanced">しわを強調</button><button aria-pressed="false" data-view="diagram">図で見る</button>
           </div>
         </div>
         <div class="paint-panel">
           <p class="story" id="revStory"></p>
           <ul class="line-chips" id="revLines"></ul>
           <p class="meta" id="revMeta"></p>
+          <div class="edit-bar" id="editBar" hidden>
+            <button class="btn btn-ghost" id="editDelete">この線を消す</button>
+            <button class="btn btn-ghost" id="editReset">読みとった形にもどす</button>
+          </div>
           <div class="panel-foot review-actions">
             <button class="btn btn-primary" id="searchBtn" hidden>見つからない線を探す</button>
             <button class="btn btn-primary" id="acceptBtn">この手で進む</button>
+            <button class="btn btn-ghost" id="editBtn">線を手で直す</button>
             <button class="link-btn" id="retakeBtn">撮り直す</button>
           </div>
         </div>

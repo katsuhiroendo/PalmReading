@@ -11,7 +11,7 @@ const round = (v) => Number(v.toFixed(3));
 const SLOTS = [...LINE_KEYS, 'transverse'];
 const BRANCH = ['UNASSESSED', 'WRITERS_FORK', 'FORK_OUTWARD', 'FORK_INWARD'];
 
-function resample(path, n) {
+export function resample(path, n) {
   const d = [0];
   for (let i = 1; i < path.length; i++) d.push(d[i - 1] + Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]));
   const total = d[d.length - 1] || 1e-9;

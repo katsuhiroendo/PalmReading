@@ -138,6 +138,43 @@ export function luminanceOf(palm) {
   return lum;
 }
 
+// ---------- しわが最も際立つモノクロ変換を写真ごとに選ぶ ----------
+// 掌のしわは血色（ヘモグロビン）の影で見えるため、赤ではほとんど見えず、緑・青で濃く見える。
+// ただしスマートフォンの青チャンネルは暗いとノイズが多い。そこで候補ごとに稜線マップを作り、
+// 「強いしわ（上位1%）÷ 地肌のきめ（75パーセンタイル）」が最も大きい変換を使う（ノイズが多いと分母が増えて選ばれない）
+export const GRAY_CANDIDATES = {
+  luma: [0.25, 0.62, 0.13],      // 緑寄りの輝度
+  greenBlue: [0.1, 0.45, 0.45],  // 緑と青
+  blue: [0.05, 0.25, 0.7],       // 青寄り
+};
+
+function grayOf(palm, w) {
+  const n = S * S, out = new Float32Array(n);
+  for (let i = 0; i < n; i++) out[i] = w[0] * palm.r[i] + w[1] * palm.g[i] + w[2] * palm.b[i];
+  return out;
+}
+
+function creaseScore(map) {
+  const vals = [];
+  for (let i = 0; i < map.contrast.length; i += 2) if (map.mask[i]) vals.push(map.contrast[i]);
+  if (vals.length < 50) return 0;
+  vals.sort((a, b) => a - b);
+  return vals[Math.floor(vals.length * 0.99)] / Math.max(vals[Math.floor(vals.length * 0.75)], 1e-6);
+}
+
+/** 写真ごとに最適なモノクロ変換で稜線マップを作る。返り値 { map, channel, scores } */
+export function creaseRidge(palm, mask) {
+  let best = null;
+  const scores = {};
+  for (const [name, w] of Object.entries(GRAY_CANDIDATES)) {
+    const map = ridgeMap(grayOf(palm, w), mask);
+    const score = creaseScore(map);
+    scores[name] = Math.round(score * 100) / 100;
+    if (!best || score > best.score) best = { map, channel: name, score };
+  }
+  return { map: best.map, channel: best.channel, scores };
+}
+
 export function skinMask(palm) {
   const n = S * S, mask = new Uint8Array(n);
   const ref = [];
@@ -388,7 +425,14 @@ export function traceLine(map, spec, suppress = null) {
   }
   if (raw.length < 6) return null;
   // 粗い経路を手がかりに、線の種類ごとの形（なめらかな弧・直線）を当てはめて確定する
-  return fitCurve(map, spec, raw, suppress) || evaluatePath(map, smooth(raw, vertical), vertical, best);
+  const fit = fitCurve(map, spec, raw, suppress);
+  if (!fit) return evaluatePath(map, smooth(raw, vertical), vertical, best);
+  // 形のモデルで決めた線を、実際のしわへ寄せ、端をしわが続くところまで合わせる
+  const refined = refineLine(map, spec, fit.path, suppress);
+  if (!refined) return fit;
+  const out = evaluatePath(map, refined, vertical, fit.score);
+  out.model = fit.model; out.curvature = fit.curvature;
+  return out;
 }
 
 // ---------- 形のモデル：始点と終点を結ぶなめらかな曲線（2次）または直線（1次） ----------
@@ -486,6 +530,132 @@ function fitCurve(map, spec, rawPx, suppress) {
   out.model = best.deg === 1 ? 'STRAIGHT' : 'CURVE';
   out.curvature = round(best.c[2]);
   return out;
+}
+
+// ---------- 線を実際のしわに合わせる ----------
+// 形のモデル（1本の弧・直線）は線の大まかな形を決めるが、実際のしわはもっと自由に曲がる。
+// そこで (1) 曲線の各点で横断方向に数画素だけ探して、最も濃いしわへ寄せ、
+// (2) 2階差分のなめらかさを保つ平滑化（Whittaker 平滑化）で曲線に戻す、を3回くり返す。
+// 最後に、両端からしわが続く限り線をのばし、弱い端は切り落とす（Canny のヒステリシスと同じ考え方）。
+const RIDGE_LOW = 0.32;   // 線が続いているとみなす強さ（97パーセンタイルを 1 とした値）
+
+function ridgeGain(map, x, y, dirx, diry, suppress) {
+  const xi = Math.round(x), yi = Math.round(y);
+  if (xi < 1 || yi < 1 || xi > S - 2 || yi > S - 2) return -1;
+  const i = yi * S + xi;
+  if (!map.mask[i] || (suppress && suppress[i])) return -1;
+  const n = Math.hypot(dirx, diry) || 1;
+  const al = Math.abs(map.tx[i] * dirx + map.ty[i] * diry) / n;
+  return Math.min(map.strength[i], 1.6) * (0.25 + 0.75 * al * al);
+}
+
+/** 対称な5重対角行列 (W + λDᵀD) y = W z を解く（D は2階差分） */
+function whittaker(z, w, lambda) {
+  const n = z.length;
+  if (n < 5) return z.slice();
+  // 帯行列（幅2）を密に持たず、各行の5要素だけ作ってガウス消去
+  const A = Array.from({ length: n }, () => new Float64Array(5)); // A[i][k] は列 i+k-2
+  const b = new Float64Array(n);
+  for (let i = 0; i < n; i++) { A[i][2] += w[i]; b[i] = w[i] * z[i]; }
+  for (let i = 0; i + 2 < n; i++) {
+    const idx = [i, i + 1, i + 2], c = [1, -2, 1];
+    for (let r = 0; r < 3; r++) for (let q = 0; q < 3; q++) A[idx[r]][idx[q] - idx[r] + 2] += lambda * c[r] * c[q];
+  }
+  for (let i = 0; i < n; i++) {
+    const piv = A[i][2];
+    for (let r = 1; r <= 2 && i + r < n; r++) {
+      const f = A[i + r][2 - r] / piv;
+      if (!f) continue;
+      for (let k = 0; k <= 2; k++) if (2 - r + k <= 4) A[i + r][2 - r + k] -= f * A[i][2 + k];
+      b[i + r] -= f * b[i];
+    }
+  }
+  const y = new Float64Array(n);
+  for (let i = n - 1; i >= 0; i--) {
+    let s = b[i];
+    for (let k = 1; k <= 2 && i + k < n; k++) s -= A[i][2 + k] * y[i + k];
+    y[i] = s / A[i][2];
+  }
+  return Array.from(y);
+}
+
+function refineLine(map, spec, pathNorm, suppress) {
+  const vertical = spec.vertical;
+  const hardLo = spec.hard[0], hardHi = spec.hard[1];
+  // 軸方向に1画素ずつの点列（軸 a、横断 c）
+  let pts = pathNorm.map(([u, v]) => [vertical ? toPxV(v) : toPxU(u), vertical ? toPxU(u) : toPxV(v)]);
+  pts.sort((p, q) => p[0] - q[0]);
+  if (pts.length < 6) return null;
+  const a0 = Math.round(pts[0][0]), a1 = Math.round(pts[pts.length - 1][0]);
+  const interp = (a) => {
+    let j = 1;
+    while (j < pts.length - 1 && pts[j][0] < a) j++;
+    const p = pts[j - 1], q = pts[j], f = (a - p[0]) / ((q[0] - p[0]) || 1);
+    return p[1] + (q[1] - p[1]) * clamp(f, 0, 1);
+  };
+  let A = [], C = [];
+  for (let a = a0; a <= a1; a++) { A.push(a); C.push(interp(a)); }
+  const xy = (a, c) => (vertical ? [c, a] : [a, c]);
+  const inHard = (c) => { const t = vertical ? fromPx(c, 0)[0] : fromPx(0, c)[1]; return t >= hardLo - 0.02 && t <= hardHi + 0.02; };
+  const gainAt = (k, c) => {
+    const slope = k > 0 && k < C.length - 1 ? (C[k + 1] - C[k - 1]) / 2 : 0;
+    const [x, y] = xy(A[k], c);
+    return inHard(c) ? ridgeGain(map, x, y, vertical ? slope : 1, vertical ? 1 : slope, suppress) : -1;
+  };
+  // (1)(2) しわへ寄せて、なめらかに戻す
+  // 寄せる幅は小さく、なめらかさは強く（ノイズや隣のしわに飛び移らない）。弱い線ほど強くならす
+  const lam = 900 + 2400 * clamp(1 - mean(C.map((c, k) => Math.max(0, gainAt(k, c)))) / 0.8, 0, 1);
+  for (const r of [3, 2, 1]) {
+    const z = [], w = [];
+    for (let k = 0; k < C.length; k++) {
+      let best = -1, bd = 0;
+      for (let d = -r; d <= r; d++) {
+        const g = gainAt(k, C[k] + d) - 0.06 * Math.abs(d);
+        if (g > best) { best = g; bd = d; }
+      }
+      z.push(C[k] + bd);
+      w.push(best > 0.2 ? Math.min(1.5, best) : 0.02);
+    }
+    C = whittaker(z, w, lam);
+  }
+  // (3) 両端をのばす・切る
+  const strong = (k) => gainAt(k, C[k]) >= RIDGE_LOW;
+  const extend = (dir) => {
+    let miss = 0, added = 0;
+    for (let step = 0; step < 60; step++) {
+      const n = C.length;
+      const k0 = dir > 0 ? n - 1 : 0;
+      const k1 = dir > 0 ? Math.max(0, n - 7) : Math.min(n - 1, 6);
+      const slope = (C[k0] - C[k1]) / ((A[k0] - A[k1]) || 1);
+      const a = A[k0] + dir, pred = C[k0] + slope * dir;
+      if (a < 1 || a > S - 2) break;
+      let best = -1, bd = 0;
+      for (let d = -1.5; d <= 1.5; d += 0.5) {
+        const [x, y] = xy(a, pred + d);
+        const g = inHard(pred + d) ? ridgeGain(map, x, y, vertical ? slope : 1, vertical ? 1 : slope, suppress) : -1;
+        if (g > best) { best = g; bd = d; }
+      }
+      if (best < 0) break;                 // 掌の外・ほかの線・探してよい範囲の外
+      const c = best >= RIDGE_LOW ? pred + bd : pred;
+      if (dir > 0) { A.push(a); C.push(c); } else { A.unshift(a); C.unshift(c); }
+      added++;
+      miss = best >= RIDGE_LOW ? 0 : miss + 1;
+      if (miss > 4) break;
+    }
+    // のばした先の弱い部分を戻す
+    for (let t = 0; t < added && C.length > 6; t++) {
+      const k = dir > 0 ? C.length - 1 : 0;
+      if (strong(k)) break;
+      if (dir > 0) { A.pop(); C.pop(); } else { A.shift(); C.shift(); }
+    }
+  };
+  extend(1); extend(-1);
+  // 両端の弱い部分を切る（線の途中の途切れは残す）
+  while (C.length > 8 && !strong(0)) { A.shift(); C.shift(); }
+  while (C.length > 8 && !strong(C.length - 1)) { A.pop(); C.pop(); }
+  if (C.length < 6) return null;
+  C = whittaker(C, C.map(() => 1), 300);
+  return A.map((a, k) => xy(a, C[k]));
 }
 
 function smooth(path, vertical) {
@@ -668,6 +838,28 @@ function lifeTail(path) {
  * 稜線マップから6本の線を判定する
  * 返り値: { paths: {name: [[u,v],...]}, branches, features }
  */
+/** 線 path より上（指側）を塞ぐマスク。頭脳線・運命線が感情線を越えないようにする */
+function maskAbove(path, margin = 0.02) {
+  const m = new Uint8Array(S * S);
+  if (!path?.length) return m;
+  const pts = [...path].sort((a, b) => a[0] - b[0]);
+  const vAt = (u) => {
+    if (u <= pts[0][0]) return pts[0][1];
+    if (u >= pts[pts.length - 1][0]) return pts[pts.length - 1][1];
+    let j = 1;
+    while (pts[j][0] < u) j++;
+    const f = (u - pts[j - 1][0]) / ((pts[j][0] - pts[j - 1][0]) || 1);
+    return pts[j - 1][1] + (pts[j][1] - pts[j - 1][1]) * f;
+  };
+  for (let x = 0; x < S; x++) {
+    const [u] = fromPx(x, 0);
+    const lim = toPxV(vAt(u) + margin);
+    for (let y = 0; y < S && y <= lim; y++) m[y * S + x] = 1;
+  }
+  return m;
+}
+const orMask = (...ms) => { const o = new Uint8Array(S * S); for (const m of ms) if (m) for (let i = 0; i < o.length; i++) o[i] |= m[i]; return o; };
+
 const MIN_PROMINENCE = 2.4;
 
 export function detectLines(map) {
@@ -677,9 +869,16 @@ export function detectLines(map) {
   raw.heart_line = traceLine(map, CORRIDORS.heart_line);
   raw.life_line = traceLine(map, CORRIDORS.life_line);
   const heartOk = raw.heart_line && confidenceOf(raw.heart_line, CORRIDORS.heart_line) >= 0.5;
+  // 生命線は親指と人差し指のあいだの縁から始まる。掌の中ほどから始まる候補（運命線などの取りちがえ）は採らない
+  if (raw.life_line) {
+    const top = raw.life_line.path.reduce((a, b) => (b[1] < a[1] ? b : a));
+    if (top[0] > 0.3 || top[1] > 0.5) raw.life_line = null;
+  }
   const lifeOk = raw.life_line && confidenceOf(raw.life_line, CORRIDORS.life_line) >= 0.5;
   const headFree = traceLine(map, CORRIDORS.head_line, lifeOk ? maskAlong([lifeTail(raw.life_line.path)], 3.5) : null);
-  const block = maskAlong([...(heartOk ? [raw.heart_line.path] : []), ...(lifeOk ? [lifeTail(raw.life_line.path)] : [])], 3.5);
+  // 頭脳線は感情線より下（手首側）を通り、感情線と交差しない
+  const heartCeil = heartOk ? maskAbove(raw.heart_line.path, 0.025) : null;
+  const block = orMask(maskAlong([...(heartOk ? [raw.heart_line.path] : []), ...(lifeOk ? [lifeTail(raw.life_line.path)] : [])], 3.5), heartCeil);
   raw.head_line = traceLine(map, CORRIDORS.head_line, block);
 
   // ますかけ線：頭脳線の通り道で見つかった線が感情線と同じで、別の頭脳線がない
@@ -710,9 +909,12 @@ export function detectLines(map) {
 
   // 補助線：主要3線の上は除外して、縦方向の線だけを探す
   const used = maskAlong(Object.values(paths), 4);
+  const aboveHeart = paths.heart_line ? maskAbove(paths.heart_line, 0.0) : null;
   for (const name of ['fate_line', 'sun_line', 'mercury_line']) {
     const spec = CORRIDORS[name];
-    const t = traceLine(map, spec, used);
+    // 運命線は手首側から上へのび、感情線の上（指のつけ根の側）には出ない
+    const t0 = traceLine(map, spec, name === 'fate_line' ? orMask(used, aboveHeart) : used);
+    const t = t0 && name === 'fate_line' && Math.max(...t0.path.map((p) => p[1])) < 0.55 ? null : t0;
     const conf = confidenceOf(t, spec);
     if (!t || conf < 0.55 || t.length < spec.minLen || t.coverage < 0.6 || prominence(map, t.path) < MIN_PROMINENCE + 0.2) {
       features[name] = { status: 'UNRESOLVED', confidence: round(conf) };

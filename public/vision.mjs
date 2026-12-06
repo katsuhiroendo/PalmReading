@@ -1,5 +1,5 @@
 // てのひら日和 ― 手の検出（MediaPipe）と、掌画像の切り出し・撮影品質の判定
-import { palmFrame, warpPalm, luminanceOf, skinMask, ridgeMap, sharpnessOf, exposureOf, S } from './palmlines.mjs';
+import { palmFrame, warpPalm, luminanceOf, skinMask, ridgeMap, sharpnessOf, exposureOf, creaseRidge, S } from './palmlines.mjs';
 import { captureChecks } from './missions.mjs';
 
 /** 掌の明るさの傾き：親指側→小指側（gradU）、指の付け根→手首（gradV）。平均に対する比 */
@@ -112,7 +112,10 @@ export function inspect(canvas, model, expectedHand, { full = false, mission = n
   out.ok = Object.values(checks).every(Boolean);
   if (full) {
     out.palm = { lum, mask, rgb: palm };
-    out.ridge = ridgeMap(lum, mask);
+    // しわが最も際立つモノクロ変換を、写真ごとに選んで稜線を求める
+    const cr = creaseRidge(palm, mask);
+    out.ridge = cr.map;
+    out.channel = cr.channel;
     out.sharpness = sharp;
   }
   return out;

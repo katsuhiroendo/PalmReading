@@ -612,3 +612,11 @@ main { position: relative; z-index: 1; }
 .line-chips li.new { border-color: var(--gold); background: #fff; box-shadow: 0 0 0 3px rgba(194, 162, 107, .18); animation: chipIn .8s var(--ease); }
 @keyframes chipIn { from { transform: scale(.92); opacity: .4; } to { transform: none; opacity: 1; } }
 .tips { counter-reset: none; }
+
+/* 手で線を直す */
+.palm-canvas.editing { touch-action: none; cursor: grab; }
+.line-chips li.pick { cursor: pointer; }
+.line-chips li.sel { border-color: var(--c); background: #fff; box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 25%, transparent); }
+.edit-bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
+.edit-bar[hidden] { display: none; }
+.edit-bar .btn { flex: 1 1 auto; padding: 10px 14px; font-size: 13px; }

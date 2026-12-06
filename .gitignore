@@ -1,3 +1,5 @@
 /public/model/
 .DS_Store
 .claude/
+/public/_tmp/
+/public/_debug.html
