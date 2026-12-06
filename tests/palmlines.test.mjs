@@ -180,3 +180,23 @@ test('the heart line is followed to its end as it curves up between the index an
     assert.ok(meanError2(p, heart3) < 0.03, 'the joined end follows the crease');
   }
 });
+
+test('the fate line runs from near the wrist across the head and heart lines up to the middle finger', () => {
+  // 掌の中央を手首の近くから中指のつけ根（土星丘）まで上る運命線（以前の版は感情線で止めていた）
+  const fate = (t) => [0.5 - 0.1 * t, 0.96 - 0.94 * t];
+  // 頭脳線のあたりで終わる運命線は、その先へのばさない
+  const shortFate = (t) => [0.5 - 0.05 * t, 0.96 - 0.56 * t];
+  for (const seed of [1, 2, 5]) {
+    const full = analyze(makeImage({ seed, extra: { fate } }));
+    const p = full.paths.fate_line;
+    assert.ok(p, `fate line found (seed ${seed})`);
+    const [bottom, top] = [p[0], p[p.length - 1]];
+    assert.ok(top[1] < 0.06 && Math.abs(top[0] - 0.4) < 0.04, `fate line reaches the middle finger (top at ${top.map((v) => v.toFixed(2))}, seed ${seed})`);
+    assert.ok(bottom[1] > 0.88, `fate line starts near the wrist (bottom at ${bottom.map((v) => v.toFixed(2))})`);
+    assert.equal(full.features.fate_line.end_zone, 'UNDER_MIDDLE');
+    assert.ok(meanError2(p, fate) < 0.03, 'the fate line stays on the crease');
+    const short = analyze(makeImage({ seed, extra: { fate: shortFate } })).paths.fate_line;
+    assert.ok(short, 'short fate line found');
+    assert.ok(Math.abs(short[short.length - 1][1] - 0.4) < 0.05, `a fate line ending near the head line is not extended (top v=${short[short.length - 1][1].toFixed(2)}, seed ${seed})`);
+  }
+});

@@ -861,7 +861,9 @@ export function endZone(name, [x, y]) {
     if (x < 0.3) return 'BETWEEN_INDEX_MIDDLE';
     return x <= 0.45 ? 'UNDER_MIDDLE' : 'UNASSESSED';
   }
-  return { fate_line: 'MID_PALM', sun_line: 'UNDER_RING', mercury_line: 'UNDER_LITTLE' }[name] || 'UNASSESSED';
+  // 運命線の終わり（上端）：中指のつけ根（土星丘）まで届くか、感情線・頭脳線のあたりで止まるか
+  if (name === 'fate_line') return y <= 0.1 ? 'UNDER_MIDDLE' : y <= 0.3 ? 'HEART_LINE' : y <= 0.5 ? 'HEAD_LINE' : 'MID_PALM';
+  return { sun_line: 'UNDER_RING', mercury_line: 'UNDER_LITTLE' }[name] || 'UNASSESSED';
 }
 
 /** 線の「くっきり度」0..1（稜線の強さと連続性から） */
@@ -958,7 +960,7 @@ function strengthNear(map, u, v) {
  * cands: [{ p:[u,v], prefer?:bool }]。opts: { maxTurn（度）, ok（曲線の点が通ってよいか）, minCover, longest（しわが続く中で最も遠い点を選ぶ） }
  * 返り値: { pts（T の次から候補点まで）, score } または null
  */
-function bestJoin(map, T, [dx, dy], cands, { maxTurn = 70, ok = () => true, minCover = 0.5, longest = false, onLevel = 0.3 } = {}) {
+function bestJoin(map, T, [dx, dy], cands, { maxTurn = 70, ok = () => true, minCover = 0.5, longest = false, onLevel = 0.3, avoid = null } = {}) {
   let best = null;
   for (const c of cands) {
     const E = c.p, L = Math.hypot(E[0] - T[0], E[1] - T[1]);
@@ -967,23 +969,34 @@ function bestJoin(map, T, [dx, dy], cands, { maxTurn = 70, ok = () => true, minC
     if (cos < Math.cos((maxTurn * Math.PI) / 180)) continue;
     const C1 = [T[0] + dx * L * 0.5, T[1] + dy * L * 0.5];
     const pts = [];
-    let on = 0, sum = 0, n = 0, tailOn = 0, tailN = 0, outside = false;
+    let on = 0, sum = 0, n = 0, tailOn = 0, tailN = 0, outside = false, crossed = 0;
     for (let i = 1; i <= 40; i++) {
       const s_ = i / 40, a = (1 - s_) ** 2, b = 2 * (1 - s_) * s_, d = s_ * s_;
       const q = [a * T[0] + b * C1[0] + d * E[0], a * T[1] + b * C1[1] + d * E[1]];
       if (!ok(q)) { outside = true; break; }
       const g = strengthNear(map, q[0], q[1]);
       if (g < 0) { if (i < 36) outside = true; continue; }
+      // ほかの線を横切るところは、しわの続き具合に数えない（横切るのはよいが、ほかの線に沿って走るのは下で外す）
+      if (avoid) { const xi = Math.round(toPxU(q[0])), yi = Math.round(toPxV(q[1])); if (xi >= 0 && yi >= 0 && xi < S && yi < S && avoid[yi * S + xi]) { pts.push(q); crossed++; continue; } }
       pts.push(q); n++; sum += Math.min(g, 1.2); if (g >= onLevel) on++;
       if (i > 30) { tailN++; if (g >= onLevel) tailOn++; }
     }
-    if (outside || n < 30) continue;
+    if (outside || n < 20 || crossed > 0.4 * (n + crossed) || n + crossed < 30) continue;
     const cover = on / n;
     if (cover < (c.prefer ? Math.min(0.4, minCover) : minCover)) continue;
     // 端までしわがあること（遠くの点を選ぶときに、しわの切れた先まで行かない）
     if (longest && tailOn < 0.7 * tailN) continue;
     const score = longest ? L + 0.05 * cover : cover * (sum / n) + (c.prefer ? 0.12 : 0);
     if (!best || score > best.score) best = { score, pts };
+  }
+  // つないだ部分も、線のほかの部分と同じく約1画素おきの点にする（点が密だと、強さ・連続性の測り方がつないだ部分にかたよる）
+  if (best) {
+    const step = 1 / PX, thin = [];
+    let last = T;
+    for (const q of best.pts) if (Math.hypot(q[0] - last[0], q[1] - last[1]) >= step) { thin.push(q); last = q; }
+    const end = best.pts[best.pts.length - 1];
+    if (thin[thin.length - 1] !== end) thin.push(end);
+    best.pts = thin;
   }
   return best;
 }
@@ -1031,6 +1044,35 @@ function extendHeartEnds(map, t) {
   return evaluatePath(map, path.map(([u, v]) => [toPxU(u), toPxV(v)]), false, t.score);
 }
 
+
+/**
+ * 運命線の両端を確かめる（path は指の側が先頭）。
+ * 運命線は手首の近く（または生命線・月丘）から掌の中央を上り、頭脳線・感情線を越えて中指のつけ根（土星丘）まで届くことが多い。
+ * 上端は感情線を越えても、ほぼまっすぐ上へ（30度まで）しわがはっきり続くかぎり中指のつけ根までのばす。
+ * 下端は手首のほうへ（35度まで、月丘のほうへ少し斜めでもよい）同じようにのばす。
+ */
+function extendFateEnds(map, t, avoid = null) {
+  let path = t.path;
+  if (path.length < 10) return t;
+  const dirAt = (pts, k) => {
+    const A = pts[0], B = pts[Math.min(pts.length - 1, k)];
+    const dx = A[0] - B[0], dy = A[1] - B[1], l = Math.hypot(dx, dy) || 1;
+    return [dx / l, dy / l];
+  };
+  const opts = { minCover: 0.75, longest: true, onLevel: 0.55, avoid };
+  // 上端：中指のつけ根のほうへ。指（v < -0.03）には入らない
+  const T = path[0], up = [];
+  for (let u = T[0] - 0.12; u <= T[0] + 0.12; u += 0.015) for (let v = -0.03; v <= T[1] - 0.03; v += 0.015) up.push({ p: [u, v] });
+  const top = bestJoin(map, T, dirAt(path, 10), up, { ...opts, maxTurn: 30, ok: ([, v]) => v >= -0.035 });
+  if (top) path = [...top.pts.reverse(), ...path];
+  // 下端：手首のほうへ
+  const rev = [...path].reverse(), B = rev[0], down = [];
+  for (let u = B[0] - 0.15; u <= B[0] + 0.15; u += 0.015) for (let v = B[1] + 0.03; v <= 1.06; v += 0.015) down.push({ p: [u, v] });
+  const bottom = bestJoin(map, B, dirAt(rev, 10), down, { ...opts, maxTurn: 35 });
+  if (bottom) path = [...path, ...bottom.pts];
+  if (path.length === t.path.length) return t;
+  return evaluatePath(map, path.map(([u, v]) => [toPxU(u), toPxV(v)]), true, t.score);
+}
 
 function lifeTail(path) {
   let d = 0;
@@ -1162,12 +1204,14 @@ export function detectLines(map) {
   const aboveHeart = paths.heart_line ? maskAbove(paths.heart_line, 0.0) : null;
   for (const name of ['fate_line', 'sun_line', 'mercury_line']) {
     const spec = CORRIDORS[name];
-    // 運命線は手首側から上へのび、感情線の上（指のつけ根の側）には出ない
+    // 運命線は、まず感情線より下（手首側）で探す（感情線そのものに乗らないように）。そのあと両端を中指のつけ根・手首のほうへのばす
     // 太陽線は運命線より小指側、水星線は運命線・太陽線より小指側を通る（縦の補助線どうしは交差しない）
     const sideBlock = name === 'fate_line' ? aboveHeart
       : orMask(...['fate_line', 'sun_line'].filter((k) => k !== name && paths[k]).map((k) => maskThumbSideOf(paths[k])));
     const t0 = traceLine(map, spec, orMask(used, sideBlock));
     let t = t0 && name === 'fate_line' && Math.max(...t0.path.map((p) => p[1])) < 0.55 ? null : t0;
+    // 線として採るかどうかは、見つけたままの部分（core）で判定する。のばした部分は bestJoin でしわが濃く続くことを確かめてある
+    const core = t;
     // 太陽線は薬指へほぼまっすぐ上る線。大きく斜めのしわ（ほかの線の一部）は太陽線としない
     if (t && name === 'sun_line') {
       const a = t.path[0], b = t.path[t.path.length - 1];
@@ -1180,6 +1224,8 @@ export function detectLines(map) {
       features[name] = { status: 'UNRESOLVED', confidence: round(conf) };
       continue;
     }
+    // 運命線は、感情線で止めずに、しわが続くかぎり中指のつけ根（土星丘）・手首のほうまでたどる
+    if (name === 'fate_line') t = extendFateEnds(map, core.path[0][1] <= core.path[core.path.length - 1][1] ? core : { ...core, path: [...core.path].reverse() }, used);
     const { path, f } = feature(name, t, conf);
     paths[name] = path; features[name] = f;
     const m = maskAlong([path], 4);
