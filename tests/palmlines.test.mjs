@@ -152,3 +152,15 @@ function meanError2(path, f) {
   const truth = Array.from({ length: 400 }, (_, k) => f(k / 399));
   return path.reduce((s, [u, v]) => s + Math.min(...truth.map(([a, b]) => Math.hypot(u - a, v - b))), 0) / path.length;
 }
+
+test('the head line starts at the index-side palm edge even when its start is broken', () => {
+  // 掌のふち（u = -0.01）から始まる頭脳線。始まってすぐのところが途切れている（以前の版は途切れの先 u≈0.06 から始めていた）
+  const head2 = (t) => { const u = -0.01 + 0.82 * t; return [u, 0.3 + 0.2 * Math.max(0, u)]; };
+  for (const seed of [1, 2, 5]) {
+    const { paths } = analyze(makeImage({ seed, edgeU: -0.01, lines: ['heart_line', 'life_line'], extra: { head2 }, gaps: { head2: [[0.02, 0.1]] } }));
+    const p = paths.head_line;
+    assert.ok(p, `head line found (seed ${seed})`);
+    assert.ok(p[0][0] <= 0.05, `head line starts at u=${p[0][0].toFixed(3)}, short of the palm edge (seed ${seed})`);
+    assert.ok(meanError2(p, head2) < 0.03, 'the joined start follows the crease');
+  }
+});

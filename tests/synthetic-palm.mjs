@@ -18,7 +18,7 @@ function rng(seed) { let a = seed; return () => { a = (a * 1664525 + 1013904223)
 
 // gaps: { 線: [[t0, t1], ...] } その区間を描かない（途中で途切れた線）
 // fragments: [線, ...] 短い線が少しずつずれて連なる形で描く（細かな線の集まり）
-export function makeImage({ lines = Object.keys(TRUE), seed = 1, depth = 42, noise = 14, view = NORMAL, gaps = {}, fragments = [], extra = {} } = {}) {
+export function makeImage({ lines = Object.keys(TRUE), seed = 1, depth = 42, noise = 14, view = NORMAL, gaps = {}, fragments = [], extra = {}, edgeU = null } = {}) {
   const SHAPES = { ...TRUE, ...extra };
   const toImg = toImgOf(view);
   const zoom = view.sx / NORMAL.sx;
@@ -52,7 +52,11 @@ export function makeImage({ lines = Object.keys(TRUE), seed = 1, depth = 42, noi
       }
     }
   }
+  // edgeU: 人差し指側の掌のふち。それより外（u が小さい側）は肌でない背景にする
+  const bg = new Uint8Array(W * H);
+  if (edgeU != null) for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if ((x - view.ox) / view.sx < edgeU) bg[y * W + x] = 1;
   for (let i = 0; i < W * H; i++) {
+    if (bg[i]) { data[i * 4] = 60; data[i * 4 + 1] = 70; data[i * 4 + 2] = 92; data[i * 4 + 3] = 255; continue; }
     const s = shade[i];
     data[i * 4] = 222 + s; data[i * 4 + 1] = 176 + s * 0.9; data[i * 4 + 2] = 152 + s * 0.85; data[i * 4 + 3] = 255;
   }
